@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { BufferReader, MAX_OBJECT_PAYLOAD_LENGTH } from "./buffer";
+import {
+  BufferReader,
+  MAX_OBJECT_PAYLOAD_LENGTH,
+  TruncatedError,
+} from "./buffer";
 import type { BufferWriter } from "./buffer";
 import {
+  decodeObjectDatagram,
   decodeObjectStreamHeader,
   decodeStreamHeaderGroup,
   decodeStreamHeaderGroupObject,
   decodeStreamHeaderTrack,
   decodeStreamHeaderTrackObject,
+  encodeObjectDatagram,
   encodeObjectStreamHeader,
   encodeStreamHeaderGroup,
   encodeStreamHeaderGroupObject,
@@ -41,6 +47,40 @@ describe("data stream messages", () => {
     expect(
       roundTrip(m, encodeObjectStreamHeader, decodeObjectStreamHeader),
     ).toEqual(m);
+  });
+
+  it("round trips OBJECT_DATAGRAM with payload and with status", () => {
+    const withPayload = {
+      type: MessageType.ObjectDatagram as const,
+      subscribeId: 1,
+      trackAlias: 2,
+      groupId: 2n ** 62n - 1n,
+      objectId: 4,
+      publisherPriority: 5,
+      objectStatus: 0,
+      objectPayload: new Uint8Array(1200).fill(3),
+    };
+    const withStatus = {
+      ...withPayload,
+      objectStatus: 3,
+      objectPayload: new Uint8Array(),
+    };
+    for (const m of [withPayload, withStatus]) {
+      expect(roundTrip(m, encodeObjectDatagram, decodeObjectDatagram)).toEqual(
+        m,
+      );
+    }
+  });
+
+  it("rejects a truncated OBJECT_DATAGRAM header", () => {
+    const bytes = encode((w) => {
+      w.writeVarint(1);
+      w.writeVarint(2);
+      w.writeVarint(3);
+    });
+    expect(() => decodeObjectDatagram(new BufferReader(bytes))).toThrow(
+      TruncatedError,
+    );
   });
 
   it("round trips STREAM_HEADER_TRACK", () => {

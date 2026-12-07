@@ -30,6 +30,18 @@ export interface ObjectStreamHeader {
   objectStatus: varint;
 }
 
+// OBJECT_DATAGRAM, the payload fills the rest of the datagram.
+export interface ObjectDatagram {
+  type: MessageType.ObjectDatagram;
+  subscribeId: varint;
+  trackAlias: varint;
+  groupId: varint;
+  objectId: varint;
+  publisherPriority: number;
+  objectStatus: varint;
+  objectPayload: Uint8Array;
+}
+
 export interface StreamHeaderTrack {
   type: MessageType.StreamHeaderTrack;
   subscribeId: varint;
@@ -81,6 +93,40 @@ export function decodeObjectStreamHeader(r: BufferReader): ObjectStreamHeader {
     objectId: r.readVarint(),
     publisherPriority: r.readUint8(),
     objectStatus: r.readVarint(),
+  };
+}
+
+export function encodeObjectDatagram(w: BufferWriter, m: ObjectDatagram) {
+  w.writeVarint(m.subscribeId);
+  w.writeVarint(m.trackAlias);
+  w.writeVarint(m.groupId);
+  w.writeVarint(m.objectId);
+  w.writeUint8(m.publisherPriority);
+  w.writeVarint(m.objectStatus);
+  w.writeBytes(m.objectPayload);
+}
+
+export function decodeObjectDatagram(r: BufferReader): ObjectDatagram {
+  const subscribeId = r.readVarint();
+  const trackAlias = r.readVarint();
+  const groupId = r.readVarint();
+  const objectId = r.readVarint();
+  const publisherPriority = r.readUint8();
+  const objectStatus = r.readVarint();
+  const length = checkLength(
+    r.remaining,
+    MAX_OBJECT_PAYLOAD_LENGTH,
+    "object payload",
+  );
+  return {
+    type: MessageType.ObjectDatagram,
+    subscribeId,
+    trackAlias,
+    groupId,
+    objectId,
+    publisherPriority,
+    objectStatus,
+    objectPayload: r.readBytes(length),
   };
 }
 
