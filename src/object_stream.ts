@@ -39,8 +39,6 @@ export class ObjectStreamDecoder {
 
   private async readHeader(): Promise<ObjectMsg | null> {
     const mt = await this.reader.readVarint();
-    console.log("decoding message type", mt);
-
     switch (mt) {
       case MessageType.ObjectStream: {
         const header = await this.reader.read(decodeObjectStreamHeader);

@@ -1,4 +1,5 @@
 import { BufferWriter } from "./buffer";
+import { ProtocolError } from "./errors";
 import { decodeControlMessage, encodeControlMessage } from "./control_messages";
 import type { ControlMessage } from "./control_messages";
 import { CURRENT_SUPPORTED_DRAFT, MessageType } from "./message_type";
@@ -27,13 +28,13 @@ export class ControlStream {
 
     const m = await this.read();
     if (!m) {
-      throw new Error("control stream closed");
+      throw new ProtocolError("control stream closed");
     }
     if (m.type != MessageType.ServerSetup) {
-      throw new Error("invalid first message on control stream");
+      throw new ProtocolError("invalid first message on control stream");
     }
     if (BigInt(m.selectedVersion) !== BigInt(CURRENT_SUPPORTED_DRAFT)) {
-      throw new Error(
+      throw new ProtocolError(
         `server selected unsupported version 0x${m.selectedVersion.toString(16)}, expected 0x${CURRENT_SUPPORTED_DRAFT.toString(16)}`,
       );
     }
