@@ -80,7 +80,10 @@ export class ObjectStreamEncoder implements ObjectMsg, MessageEncoder {
   }
 
   async encode(e: Encoder): Promise<void> {
-    if (this.type === MessageType.ObjectStream || this.type === MessageType.ObjectDatagram) {
+    if (
+      this.type === MessageType.ObjectStream ||
+      this.type === MessageType.ObjectDatagram
+    ) {
       await e.writeVarint(this.type);
       await e.writeVarint(this.subscribeId);
       await e.writeVarint(this.trackAlias);

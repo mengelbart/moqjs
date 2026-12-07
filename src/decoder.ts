@@ -52,7 +52,7 @@ class Decoder {
   async read(
     buffer: Uint8Array,
     offset: number,
-    length: number
+    length: number,
   ): Promise<Uint8Array> {
     const data = await this.readOrEOF(buffer, offset, length);
     if (!data) {
@@ -65,7 +65,7 @@ class Decoder {
   async readOrEOF(
     buffer: Uint8Array,
     offset: number,
-    length: number
+    length: number,
   ): Promise<Uint8Array | null> {
     const start = offset;
     const reader = this.reader.getReader({ mode: "byob" });
@@ -74,7 +74,7 @@ class Decoder {
         const buf = new Uint8Array(
           buffer.buffer,
           buffer.byteOffset + offset,
-          length - offset
+          length - offset,
         );
         const { value, done } = await reader.read(buf);
         if (done) {
@@ -86,7 +86,7 @@ class Decoder {
         buffer = new Uint8Array(
           value.buffer,
           value.byteOffset - offset,
-          length
+          length,
         );
         offset += value.byteLength;
       }
@@ -364,7 +364,7 @@ class Decoder {
     const length = toLength(
       await this.readVarint(),
       MAX_OBJECT_PAYLOAD_LENGTH,
-      "object payload"
+      "object payload",
     );
     let objectStatus;
     if (length === 0) {
@@ -397,7 +397,7 @@ class Decoder {
     const length = toLength(
       await this.readVarint(),
       MAX_OBJECT_PAYLOAD_LENGTH,
-      "object payload"
+      "object payload",
     );
     let objectStatus;
     if (length === 0) {
@@ -414,7 +414,7 @@ class Decoder {
     const length = toLength(
       await this.readVarint(),
       MAX_STRING_LENGTH,
-      "string"
+      "string",
     );
     const data = await this.readN(length);
     return new TextDecoder().decode(data);
@@ -425,7 +425,7 @@ class Decoder {
     const length = toLength(
       await this.readVarint(),
       MAX_PARAMETER_VALUE_LENGTH,
-      "parameter value"
+      "parameter value",
     );
     return {
       type: type,
@@ -489,7 +489,7 @@ export class ObjectStreamDecoder extends Decoder {
   }
 
   async pull(
-    controller: ReadableStreamDefaultController<ObjectMsg>
+    controller: ReadableStreamDefaultController<ObjectMsg>,
   ): Promise<void> {
     if (this.state === EncoderState.TrackStream) {
       const o = await this.streamHeaderTrackObject();
