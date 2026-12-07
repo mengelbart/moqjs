@@ -16,3 +16,7 @@ export {
 } from "./errors";
 export type { Logger } from "./logger";
 export type { varint } from "./varint";
+export type { KeyValuePair } from "./wire/key_value";
+export type { Location, TrackNamespace } from "./wire/primitives";
+export { PublishDoneCode, RequestErrorCode } from "./wire/request";
+export type { Redirect } from "./wire/request";

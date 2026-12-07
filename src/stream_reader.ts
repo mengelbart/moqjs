@@ -1,6 +1,7 @@
 import { BufferReader, TruncatedError, checkLength } from "./buffer";
 import type { varint } from "./varint";
 import { Reader } from "./wire/buffer";
+import { streamError } from "./webtransport";
 
 // Buffered reader that holds one reader for the lifetime of a byte stream.
 export class StreamReader {
@@ -129,10 +130,8 @@ export class StreamReader {
   }
 
   async cancel(code?: number): Promise<void> {
-    const reason =
-      code !== undefined && typeof WebTransportError === "function"
-        ? new WebTransportError("stream cancelled", { streamErrorCode: code })
-        : code;
-    await this.reader.cancel(reason);
+    this.done = true;
+    this.start = this.end;
+    await this.reader.cancel(streamError(code));
   }
 }

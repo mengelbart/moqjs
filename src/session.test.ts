@@ -1,17 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BufferWriter } from "./buffer";
-import {
-  FilterType,
-  decodeControlMessage,
-  encodeControlMessage,
-} from "./control_messages";
-import type { ControlMessage } from "./control_messages";
-import {
-  encodeObjectDatagram,
-  encodeObjectStreamHeader,
-  encodeStreamHeaderGroup,
-  encodeStreamHeaderGroupObject,
-} from "./data_messages";
 import {
   MoqError,
   ProtocolError,
@@ -19,16 +6,10 @@ import {
   SubscribeError,
 } from "./errors";
 import type { Logger } from "./logger";
-import { MessageType } from "./message_type";
 import { Session } from "./session";
 import { StreamReader } from "./stream_reader";
-import {
-  GroupOrder,
-  ObjectStatus,
-  UNSUBSCRIBE_TIMEOUT_MS,
-} from "./subscription";
-import type { MoqObject, Subscription } from "./subscription";
-import { concat, encode } from "./test_util";
+import { GroupOrder, PUBLISH_DONE_TIMEOUT_MS } from "./subscription";
+import type { SubscribeOptions, Subscription } from "./subscription";
 import type {
   BidirectionalStream,
   SendStream,
@@ -49,27 +30,53 @@ import {
   encodeControlMessage as encodeFrame,
   parseBody,
   readControlMessageBody,
+  readControlMessageFrame,
 } from "./wire/framing";
+import type { ControlMessageFrame } from "./wire/framing";
 import { readKeyValuePairs, writeKeyValuePairs } from "./wire/key_value";
 import type { KeyValuePair } from "./wire/key_value";
+import { LocationFilterType } from "./wire/parameters";
+import type { MessageParameters } from "./wire/parameters";
+import {
+  PublishDoneCode,
+  RequestErrorCode,
+  StreamErrorCode,
+  encodePublishDone,
+  encodePublishStateNotify,
+  encodeRedirect,
+  encodeRequestError,
+  encodeSubscribeOk,
+  parseRequestError,
+  parseSubscribe,
+} from "./wire/request";
+import type { Subscribe, SubscribeOk } from "./wire/request";
 import { StreamType } from "./wire/streams";
 import { Writer } from "./wire/buffer";
 
 // Readable stream fed by the test.
 class Pipe<T> {
   readonly readable: ReadableStream<T>;
+  // Resolves with the reason when the reader cancels the stream.
+  readonly cancelled: Promise<unknown>;
   private controller!: ReadableStreamDefaultController<T>;
 
   constructor() {
+    let onCancel!: (reason: unknown) => void;
+    this.cancelled = new Promise((resolve) => (onCancel = resolve));
     this.readable = new ReadableStream<T>({
       start: (c) => {
         this.controller = c;
       },
+      cancel: (reason) => onCancel(reason),
     });
   }
 
   push(v: T) {
     this.controller.enqueue(v);
+  }
+
+  close() {
+    this.controller.close();
   }
 
   error(err: unknown) {
@@ -78,6 +85,51 @@ class Pipe<T> {
     } catch {
       // already errored or closed
     }
+  }
+}
+
+// A bidirectional stream between the client and the fake server.
+class FakeBidi {
+  readonly toClient = new Pipe<Uint8Array>();
+  readonly toServer = new Pipe<Uint8Array>();
+  readonly client: BidirectionalStream;
+  // Resolves with the reason when the client resets its sending direction.
+  readonly aborted: Promise<unknown>;
+  // Resolves when the client sends FIN.
+  readonly finished: Promise<void>;
+
+  constructor(transport: FakeTransport) {
+    let onAbort!: (reason: unknown) => void;
+    let onFinish!: () => void;
+    this.aborted = new Promise((resolve) => (onAbort = resolve));
+    this.finished = new Promise((resolve) => (onFinish = resolve));
+    const writable = new WritableStream<Uint8Array>({
+      write: (chunk) => {
+        if (transport.closeInfo) {
+          throw new Error("transport closed");
+        }
+        this.toServer.push(chunk.slice());
+      },
+      close: () => {
+        this.toServer.close();
+        onFinish();
+      },
+      abort: (reason) => {
+        this.toServer.error(reason);
+        onAbort(reason);
+      },
+    });
+    this.client = { readable: this.toClient.readable, writable };
+  }
+
+  // Resolves with the STOP_SENDING code the client sent.
+  get stopSending(): Promise<unknown> {
+    return this.toClient.cancelled;
+  }
+
+  close() {
+    this.toClient.error(new Error("transport closed"));
+    this.toServer.error(new Error("transport closed"));
   }
 }
 
@@ -90,13 +142,16 @@ class FakeTransport implements Transport {
   readonly ready: Promise<undefined>;
   readonly closed: Promise<WebTransportCloseInfo>;
   closeInfo?: WebTransportCloseInfo;
-  readonly toClient = new Pipe<Uint8Array>();
-  readonly toServer = new Pipe<Uint8Array>();
   readonly clientUni = new Pipe<Uint8Array>();
   clientUniStreams = 0;
+  readonly clientBidi = new Pipe<FakeBidi>();
+  clientBidiStreams = 0;
+  readonly bidis: FakeBidi[] = [];
   readonly uni = new Pipe<ReadableStream<Uint8Array>>();
+  readonly serverBidi = new Pipe<BidirectionalStream>();
   readonly dgrams = new Pipe<Uint8Array>();
   readonly incomingUnidirectionalStreams = this.uni.readable;
+  readonly incomingBidirectionalStreams = this.serverBidi.readable;
   readonly datagrams = { readable: this.dgrams.readable };
   private resolveReady!: () => void;
   private resolveClosed!: (info: WebTransportCloseInfo) => void;
@@ -120,15 +175,11 @@ class FakeTransport implements Transport {
   }
 
   createBidirectionalStream(): Promise<BidirectionalStream> {
-    const writable = new WritableStream<Uint8Array>({
-      write: (chunk) => {
-        if (this.closeInfo) {
-          throw new Error("transport closed");
-        }
-        this.toServer.push(chunk.slice());
-      },
-    });
-    return Promise.resolve({ readable: this.toClient.readable, writable });
+    this.clientBidiStreams++;
+    const bidi = new FakeBidi(this);
+    this.bidis.push(bidi);
+    this.clientBidi.push(bidi);
+    return Promise.resolve(bidi.client);
   }
 
   createUnidirectionalStream(): Promise<SendStream> {
@@ -152,20 +203,19 @@ class FakeTransport implements Transport {
     this.closeInfo = info;
     const err = new Error("transport closed");
     for (const p of [
-      this.toClient,
-      this.toServer,
       this.clientUni,
+      this.clientBidi,
       this.uni,
+      this.serverBidi,
       this.dgrams,
     ]) {
       p.error(err);
     }
+    for (const b of this.bidis) {
+      b.close();
+    }
     this.resolveClosed(info);
   }
-}
-
-function encodeMessage(m: ControlMessage): Uint8Array {
-  return encode((w) => encodeControlMessage(w, m));
 }
 
 interface OpenedStream {
@@ -175,18 +225,53 @@ interface OpenedStream {
   close(): void;
 }
 
-// Server side of a fake transport. Setup and the control streams follow
-// draft-23, the request and data helpers still speak draft-05.
+// Server side of a request stream.
+class ServerRequest {
+  readonly bidi: FakeBidi;
+  private reader: StreamReader;
+
+  constructor(bidi: FakeBidi) {
+    this.bidi = bidi;
+    this.reader = new StreamReader(bidi.toServer.readable);
+  }
+
+  async read(): Promise<ControlMessageFrame | null> {
+    if (await this.reader.atEof()) {
+      return null;
+    }
+    return this.reader.readWire((r) => readControlMessageFrame(r, 1 << 20));
+  }
+
+  async expect(type: number): Promise<Uint8Array> {
+    const frame = await this.read();
+    expect(frame?.type).toBe(type);
+    return frame!.body;
+  }
+
+  send(bytes: Uint8Array) {
+    this.bidi.toClient.push(bytes);
+  }
+
+  fin() {
+    this.bidi.toClient.close();
+  }
+
+  reset() {
+    this.bidi.toClient.error(new Error("stream reset"));
+  }
+}
+
+// Server side of a fake transport.
 class FakeServer {
   readonly transport: FakeTransport;
   control?: OpenedStream;
-  private reader: StreamReader;
   private clientControl: StreamReader;
+  private requests: ReadableStreamDefaultReader<FakeBidi>;
 
   constructor(transport: FakeTransport) {
     this.transport = transport;
-    this.reader = new StreamReader(transport.toServer.readable);
     this.clientControl = new StreamReader(transport.clientUni.readable);
+    this.requests = transport.clientBidi.readable.getReader();
   }
 
   // Reads the client's control stream type and SETUP options.
@@ -216,109 +301,35 @@ class FakeServer {
     this.control!.push(bytes);
   }
 
-  read(): Promise<ControlMessage> {
-    return this.reader.read(decodeControlMessage);
+  async acceptRequest(): Promise<ServerRequest> {
+    const { value } = await this.requests.read();
+    return new ServerRequest(value!);
   }
 
-  async expect<T extends ControlMessage["type"]>(
-    type: T,
-  ): Promise<Extract<ControlMessage, { type: T }>> {
-    const m = await this.read();
-    expect(m.type).toBe(type);
-    return m as Extract<ControlMessage, { type: T }>;
+  async acceptSubscribe(): Promise<{ request: ServerRequest; msg: Subscribe }> {
+    const request = await this.acceptRequest();
+    const msg = parseSubscribe(
+      await request.expect(ControlMessageType.Subscribe),
+    );
+    return { request, msg };
   }
 
-  send(m: ControlMessage) {
-    this.transport.toClient.push(encodeMessage(m));
-  }
-
-  async acceptSubscribe() {
-    const m = await this.expect(MessageType.Subscribe);
-    this.send({
-      type: MessageType.SubscribeOk,
-      subscribeId: m.subscribeId,
-      expires: 0,
-      groupOrder: 1,
-      contentExists: false,
-    });
-    return m;
-  }
-
-  subscribeDone(subscribeId: number, statusCode = 3, reasonPhrase = "ended") {
-    this.send({
-      type: MessageType.SubscribeDone,
-      subscribeId,
-      statusCode,
-      reasonPhrase,
-      contentExists: true,
-      finalGroup: 9,
-      finalObject: 8,
-    });
+  // Opens a server-initiated request stream.
+  openRequest(): ServerRequest {
+    const bidi = new FakeBidi(this.transport);
+    this.transport.bidis.push(bidi);
+    this.transport.serverBidi.push(bidi.client);
+    return new ServerRequest(bidi);
   }
 
   openStream(): OpenedStream {
-    let controller!: ReadableStreamDefaultController<Uint8Array>;
-    let onCancel!: (reason: unknown) => void;
-    const cancelled = new Promise<unknown>((resolve) => (onCancel = resolve));
-    const stream = new ReadableStream<Uint8Array>({
-      start: (c) => {
-        controller = c;
-      },
-      cancel: (reason) => onCancel(reason),
-    });
-    this.transport.uni.push(stream);
+    const pipe = new Pipe<Uint8Array>();
+    this.transport.uni.push(pipe.readable);
     return {
-      cancelled,
-      push: (b) => controller.enqueue(b),
-      close: () => controller.close(),
+      cancelled: pipe.cancelled,
+      push: (b) => pipe.push(b),
+      close: () => pipe.close(),
     };
-  }
-
-  // Opens a group stream carrying the given payloads as objects 0..n-1.
-  sendGroup(
-    subscribeId: number,
-    groupId: number,
-    payloads: Uint8Array[],
-  ): OpenedStream {
-    const s = this.openStream();
-    const w = new BufferWriter();
-    w.writeVarint(MessageType.StreamHeaderGroup);
-    encodeStreamHeaderGroup(w, {
-      type: MessageType.StreamHeaderGroup,
-      subscribeId,
-      trackAlias: subscribeId,
-      groupId,
-      publisherPriority: 7,
-    });
-    payloads.forEach((objectPayload, objectId) =>
-      encodeStreamHeaderGroupObject(w, { objectId, objectPayload }),
-    );
-    s.push(w.finish().slice());
-    return s;
-  }
-
-  sendDatagram(
-    subscribeId: number,
-    groupId: number,
-    objectId: number,
-    objectPayload: Uint8Array,
-    objectStatus = 0,
-  ) {
-    this.transport.dgrams.push(
-      encode((w) => {
-        w.writeVarint(MessageType.ObjectDatagram);
-        encodeObjectDatagram(w, {
-          type: MessageType.ObjectDatagram,
-          subscribeId,
-          trackAlias: subscribeId,
-          groupId,
-          objectId,
-          publisherPriority: 3,
-          objectStatus,
-          objectPayload,
-        });
-      }),
-    );
   }
 }
 
@@ -333,27 +344,37 @@ async function connect(
   return { session: await pending, server };
 }
 
+function subscribeOk(m: Partial<SubscribeOk> = {}): Uint8Array {
+  return encodeSubscribeOk({
+    trackAlias: 7,
+    parameters: {},
+    trackProperties: [],
+    ...m,
+  });
+}
+
 async function subscribe(
   session: Session,
   server: FakeServer,
-  options: Parameters<Session["subscribe"]>[2] = {},
-): Promise<{ sub: Subscription; id: number }> {
-  const pending = session.subscribe("ns", "track", options);
-  const m = await server.acceptSubscribe();
-  return { sub: await pending, id: Number(m.subscribeId) };
+  options: SubscribeOptions = {},
+  ok: Partial<SubscribeOk> = {},
+): Promise<{ sub: Subscription; request: ServerRequest; msg: Subscribe }> {
+  const pending = session.subscribe(["ns"], "track", options);
+  const { request, msg } = await server.acceptSubscribe();
+  request.send(subscribeOk(ok));
+  return { sub: await pending, request, msg };
 }
 
-async function readAll(
-  r: ReadableStreamDefaultReader<MoqObject>,
-  n: number,
-): Promise<MoqObject[]> {
-  const out: MoqObject[] = [];
-  for (let i = 0; i < n; i++) {
-    const { done, value } = await r.read();
-    expect(done).toBe(false);
-    out.push(value!);
-  }
-  return out;
+function bytes(s: string): Uint8Array {
+  return new TextEncoder().encode(s);
+}
+
+// Stream error code of a reset or STOP_SENDING reason.
+function streamErrorCode(reason: unknown): unknown {
+  return typeof WebTransportError === "function" &&
+    reason instanceof WebTransportError
+    ? reason.streamErrorCode
+    : reason;
 }
 
 function recordingLogger(): Logger & { lines: string[] } {
@@ -688,7 +709,7 @@ describe("Session control stream", () => {
       expect(ongoaway).toHaveBeenCalledWith("https://b/moq", 3000),
     );
     expect(server.transport.closeInfo).toBeUndefined();
-    await expect(session.subscribe("ns", "track")).rejects.toThrow(
+    await expect(session.subscribe(["ns"], "track")).rejects.toThrow(
       "going away",
     );
     session.close();
@@ -725,316 +746,474 @@ describe("Session control stream", () => {
 });
 
 describe("Session subscribe", () => {
-  it("rejects because SUBSCRIBE is not implemented yet", async () => {
-    const { session } = await connect();
-    const err: unknown = await session
-      .subscribe("ns", "track")
-      .catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(MoqError);
-    expect((err as Error).message).toContain("not implemented");
-  });
-});
-
-// Draft-05 subscription tests, to be ported with SUBSCRIBE (C3) and the data
-// plane (C4).
-describe.skip("Session subscriptions", () => {
-  it("sends SUBSCRIBE with default options", async () => {
+  it("sends SUBSCRIBE on a new request stream with even request IDs", async () => {
     const { session, server } = await connect();
-    const pending = session.subscribe("ns", "track");
-    const m = await server.acceptSubscribe();
-    expect(m).toMatchObject({
-      trackNamespace: "ns",
-      trackName: "track",
-      subscriberPriority: 0,
-      groupOrder: 1,
-      filterType: FilterType.LatestGroup,
-      subscribeParameters: [],
+    const first = await subscribe(
+      session,
+      server,
+      {},
+      {
+        trackAlias: 3,
+        parameters: { expires: 1000, largestObject: { group: 4, object: 5 } },
+        trackProperties: [{ type: 0x78, value: 9 }],
+      },
+    );
+    expect(first.msg).toEqual({
+      requestId: 0,
+      track: { namespace: [bytes("ns")], name: bytes("track") },
+      parameters: {},
     });
-    const sub = await pending;
-    expect(sub.trackNamespace).toBe("ns");
-    expect(sub.trackName).toBe("track");
+    expect(first.sub).toMatchObject({
+      trackNamespace: [bytes("ns")],
+      trackName: bytes("track"),
+      trackAlias: 3,
+      expires: 1000,
+      largestObject: { group: 4, object: 5 },
+      trackProperties: [{ type: 0x78, value: 9 }],
+    });
+
+    const pending = session.subscribe(
+      ["a", new Uint8Array([0xff])],
+      new Uint8Array([1, 2]),
+    );
+    const second = await server.acceptSubscribe();
+    expect(second.msg).toMatchObject({
+      requestId: 2,
+      track: {
+        namespace: [bytes("a"), new Uint8Array([0xff])],
+        name: new Uint8Array([1, 2]),
+      },
+    });
+    second.request.send(subscribeOk({ trackAlias: 4 }));
+    await pending;
+    expect(server.transport.clientBidiStreams).toBe(2);
   });
 
-  it("encodes subscribe options", async () => {
+  it("encodes subscribe options as parameters", async () => {
     const { session, server } = await connect();
     session
-      .subscribe("ns", "track", {
+      .subscribe(["ns"], "track", {
         priority: 200,
         groupOrder: GroupOrder.Descending,
-        filter: {
-          type: "absolute-range",
-          startGroup: 1,
-          startObject: 2,
-          endGroup: 3,
-          endObject: 4,
-        },
+        filter: { type: "latest-group" },
       })
       .catch(() => {});
-    expect(await server.expect(MessageType.Subscribe)).toMatchObject({
+    expect((await server.acceptSubscribe()).msg.parameters).toEqual({
       subscriberPriority: 200,
       groupOrder: 2,
-      filterType: FilterType.AbsoluteRange,
-      startGroup: 1,
-      startObject: 2,
-      endGroup: 3,
-      endObject: 4,
+      locationFilter: { type: LocationFilterType.RelativeStart, startGroup: 1 },
     });
   });
 
-  it("delivers objects from streams and datagrams", async () => {
+  it.each<[SubscribeOptions["filter"], MessageParameters["locationFilter"]]>([
+    [{ type: "next-object" }, { type: LocationFilterType.NextObject }],
+    [
+      { type: "relative-start", startGroup: 3 },
+      { type: LocationFilterType.RelativeStart, startGroup: 3 },
+    ],
+    [
+      { type: "absolute-start", startGroup: 1, startObject: 2 },
+      {
+        type: LocationFilterType.AbsoluteStart,
+        start: { group: 1, object: 2 },
+      },
+    ],
+    [
+      {
+        type: "absolute-start-group-end",
+        startGroup: 1,
+        startObject: 2,
+        endGroup: 5,
+      },
+      {
+        type: LocationFilterType.AbsoluteStartGroupEnd,
+        start: { group: 1, object: 2 },
+        endGroup: 5,
+      },
+    ],
+    [
+      {
+        type: "absolute-range",
+        startGroup: 1,
+        startObject: 2,
+        endGroup: 5,
+        endObject: 6,
+      },
+      {
+        type: LocationFilterType.AbsoluteRange,
+        start: { group: 1, object: 2 },
+        end: { group: 5, object: 6 },
+      },
+    ],
+  ])("encodes filter %j", async (filter, locationFilter) => {
     const { session, server } = await connect();
-    const { sub, id } = await subscribe(session, server);
-    const reader = sub.readable.getReader();
-
-    const s = server.sendGroup(id, 5, [
-      new Uint8Array([1, 2]),
-      new Uint8Array(),
-    ]);
-    s.close();
-    expect(await readAll(reader, 2)).toEqual([
-      {
-        groupId: 5,
-        objectId: 0,
-        status: ObjectStatus.Normal,
-        publisherPriority: 7,
-        payload: new Uint8Array([1, 2]),
-      },
-      {
-        groupId: 5,
-        objectId: 1,
-        status: ObjectStatus.Normal,
-        publisherPriority: 7,
-        payload: new Uint8Array(),
-      },
-    ]);
-
-    server.sendDatagram(id, 6, 0, new Uint8Array([9]));
-    server.sendDatagram(id, 6, 1, new Uint8Array(), 3);
-    expect(await readAll(reader, 2)).toEqual([
-      {
-        groupId: 6,
-        objectId: 0,
-        status: ObjectStatus.Normal,
-        publisherPriority: 3,
-        payload: new Uint8Array([9]),
-      },
-      {
-        groupId: 6,
-        objectId: 1,
-        status: ObjectStatus.EndOfGroup,
-        publisherPriority: 3,
-        payload: new Uint8Array(),
-      },
-    ]);
+    session
+      .subscribe(["ns"], "track", {
+        filter,
+        groupOrder: GroupOrder.Ascending,
+      })
+      .catch(() => {});
+    expect((await server.acceptSubscribe()).msg.parameters).toEqual({
+      groupOrder: 1,
+      locationFilter,
+    });
   });
 
-  it("delivers OBJECT_STREAM objects", async () => {
+  it("rejects an invalid track name without sending SUBSCRIBE", async () => {
     const { session, server } = await connect();
-    const { sub, id } = await subscribe(session, server);
-    const s = server.openStream();
-    s.push(
-      concat(
-        encode((w) => {
-          w.writeVarint(MessageType.ObjectStream);
-          encodeObjectStreamHeader(w, {
-            type: MessageType.ObjectStream,
-            subscribeId: id,
-            trackAlias: id,
-            groupId: 1,
-            objectId: 2,
-            publisherPriority: 4,
-            objectStatus: 0,
-          });
-        }),
-        new Uint8Array([5, 6, 7]),
-      ),
-    );
-    s.close();
-    expect(await readAll(sub.readable.getReader(), 1)).toEqual([
-      {
-        groupId: 1,
-        objectId: 2,
-        status: ObjectStatus.Normal,
-        publisherPriority: 4,
-        payload: new Uint8Array([5, 6, 7]),
-      },
-    ]);
+    await expect(
+      session.subscribe(["ns"], new Uint8Array(4095)),
+    ).rejects.toThrow("too long");
+    expect(server.transport.clientBidiStreams).toBe(0);
+    const { msg } = await subscribe(session, server);
+    expect(msg.requestId).toBe(0);
   });
 
-  it("rejects with SubscribeError on SUBSCRIBE_ERROR", async () => {
+  it("rejects with SubscribeError on REQUEST_ERROR and closes the stream", async () => {
     const logger = recordingLogger();
     const { session, server } = await connect({ logger });
-    const pending = session.subscribe("ns", "track");
-    const m = await server.expect(MessageType.Subscribe);
-    server.send({
-      type: MessageType.SubscribeError,
-      subscribeId: m.subscribeId,
-      errorCode: 404,
-      reasonPhrase: "not\nfound",
-      trackAlias: m.trackAlias,
-    });
+    const pending = session.subscribe(["ns"], "track");
+    const { request } = await server.acceptSubscribe();
+    request.send(
+      encodeRequestError({
+        errorCode: RequestErrorCode.DoesNotExist,
+        retryInterval: 1001,
+        reason: "not\nfound",
+        details: [],
+      }),
+    );
     const err: unknown = await pending.catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SubscribeError);
-    expect(err).toMatchObject({ code: 404, reason: "not\nfound" });
+    expect(err).toMatchObject({
+      code: RequestErrorCode.DoesNotExist,
+      retryInterval: 1001,
+      reason: "not\nfound",
+    });
     expect(logger.lines.some((l) => l.includes("not\\u000afound"))).toBe(true);
     expect(logger.lines.some((l) => l.includes("not\nfound"))).toBe(false);
+    request.fin();
+    await request.bidi.finished;
   });
 
-  it("closes the readable and resolves done on SUBSCRIBE_DONE", async () => {
+  it("reports the REDIRECT error detail", async () => {
     const { session, server } = await connect();
-    const { sub, id } = await subscribe(session, server);
-    server.subscribeDone(id);
-    await expect(sub.done).resolves.toEqual({
-      statusCode: 3,
-      reason: "ended",
-      finalGroup: 9,
-      finalObject: 8,
-    });
-    expect(await sub.readable.getReader().read()).toEqual({
-      done: true,
-      value: undefined,
-    });
-  });
-
-  it("delivers in-flight stream objects before closing on SUBSCRIBE_DONE", async () => {
-    const { session, server } = await connect();
-    const { sub, id } = await subscribe(session, server);
-    const reader = sub.readable.getReader();
-    const s = server.sendGroup(id, 1, [new Uint8Array([1])]);
-    expect(await readAll(reader, 1)).toHaveLength(1);
-    server.subscribeDone(id);
-    s.push(
-      encode((w) =>
-        encodeStreamHeaderGroupObject(w, {
-          objectId: 1,
-          objectPayload: new Uint8Array([2]),
-        }),
-      ),
+    const pending = session.subscribe(["ns"], "track");
+    const { request } = await server.acceptSubscribe();
+    const redirect = {
+      connectUri: "https://other/moq",
+      track: { namespace: [bytes("x")], name: bytes("y") },
+    };
+    request.send(
+      encodeRequestError({
+        errorCode: RequestErrorCode.Redirect,
+        retryInterval: 0,
+        reason: "",
+        details: [encodeRedirect(redirect)],
+      }),
     );
-    s.close();
-    expect((await readAll(reader, 1))[0]?.objectId).toBe(1);
-    expect((await reader.read()).done).toBe(true);
-    await expect(sub.done).resolves.toMatchObject({ statusCode: 3 });
+    await expect(pending).rejects.toMatchObject({ redirect });
   });
 
-  it("unsubscribe sends UNSUBSCRIBE and closes the readable", async () => {
+  it("closes with MALFORMED_MESSAGE on REDIRECT without detail", async () => {
     const { session, server } = await connect();
-    const { sub, id } = await subscribe(session, server);
-    const unsubscribed = sub.unsubscribe();
-    expect(await server.expect(MessageType.Unsubscribe)).toEqual({
-      type: MessageType.Unsubscribe,
-      subscribeId: id,
+    session.subscribe(["ns"], "track").catch(() => {});
+    const { request } = await server.acceptSubscribe();
+    request.send(
+      encodeRequestError({
+        errorCode: RequestErrorCode.Redirect,
+        retryInterval: 0,
+        reason: "",
+        details: [],
+      }),
+    );
+    await expectClosedWith(session, SessionErrorCode.MalformedMessage);
+  });
+
+  it("ends on PUBLISH_DONE once all streams were received", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    request.send(
+      encodePublishDone({
+        statusCode: PublishDoneCode.TrackEnded,
+        streamCount: 0,
+        reason: "ended",
+      }),
+    );
+    await expect(sub.done).resolves.toEqual({
+      statusCode: PublishDoneCode.TrackEnded,
+      streamCount: 0,
+      reason: "ended",
     });
     expect((await sub.readable.getReader().read()).done).toBe(true);
-
-    const s = server.sendGroup(id, 1, [new Uint8Array([1])]);
-    await s.cancelled;
-
-    server.subscribeDone(id, 0, "unsubscribed");
-    await unsubscribed;
-    await expect(sub.done).resolves.toMatchObject({
-      statusCode: 0,
-      reason: "unsubscribed",
-    });
+    request.fin();
+    await request.bidi.finished;
   });
 
-  it("ends an unsubscribed subscription after a timeout", async () => {
+  it("ends after a timeout when PUBLISH_DONE reports pending streams", async () => {
     const { session, server } = await connect();
-    const { sub } = await subscribe(session, server);
+    const { sub, request } = await subscribe(session, server);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const unsubscribed = sub.unsubscribe();
-    await server.expect(MessageType.Unsubscribe);
-    vi.advanceTimersByTime(UNSUBSCRIBE_TIMEOUT_MS);
-    await unsubscribed;
-    await expect(sub.done).resolves.toEqual({
-      statusCode: 0,
-      reason: "unsubscribed",
-    });
+    request.send(
+      encodePublishDone({ statusCode: 2, streamCount: 3, reason: "" }),
+    );
+    request.fin();
+    await request.bidi.finished;
+    let ended = false;
+    void sub.done.then(() => (ended = true));
+    await Promise.resolve();
+    expect(ended).toBe(false);
+    vi.advanceTimersByTime(PUBLISH_DONE_TIMEOUT_MS);
+    await expect(sub.done).resolves.toMatchObject({ streamCount: 3 });
+  });
+
+  it("unsubscribe cancels the request stream", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    await sub.unsubscribe();
+    expect(streamErrorCode(await request.bidi.aborted)).toBe(
+      StreamErrorCode.Cancelled,
+    );
+    expect(streamErrorCode(await request.bidi.stopSending)).toBe(
+      StreamErrorCode.Cancelled,
+    );
+    await expect(sub.done).resolves.toEqual({ reason: "unsubscribed" });
+    expect((await sub.readable.getReader().read()).done).toBe(true);
   });
 
   it("unsubscribes when the readable is cancelled", async () => {
     const { session, server } = await connect();
-    const { sub, id } = await subscribe(session, server);
+    const { sub, request } = await subscribe(session, server);
     await sub.readable.cancel();
-    expect(await server.expect(MessageType.Unsubscribe)).toMatchObject({
-      subscribeId: id,
-    });
-  });
-
-  it("drops objects for unknown subscriptions", async () => {
-    const logger = recordingLogger();
-    const { session, server } = await connect({ logger });
-    const s = server.sendGroup(42, 1, [new Uint8Array([1])]);
-    await s.cancelled;
-    server.sendDatagram(42, 1, 0, new Uint8Array([1]));
-
-    const { sub, id } = await subscribe(session, server);
-    server.sendDatagram(id, 2, 0, new Uint8Array([2]));
-    expect((await readAll(sub.readable.getReader(), 1))[0]?.groupId).toBe(2);
-    expect(
-      logger.lines.filter((l) => l.includes("unknown subscription 42")),
-    ).toHaveLength(2);
+    await request.bidi.aborted;
+    await expect(sub.done).resolves.toEqual({ reason: "unsubscribed" });
   });
 
   it("rejects a pending subscribe when its signal aborts", async () => {
     const { session, server } = await connect();
     const ac = new AbortController();
-    const pending = session.subscribe("ns", "track", { signal: ac.signal });
-    const m = await server.expect(MessageType.Subscribe);
+    const pending = session.subscribe(["ns"], "track", { signal: ac.signal });
+    const { request } = await server.acceptSubscribe();
     ac.abort();
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
-    expect(await server.expect(MessageType.Unsubscribe)).toMatchObject({
-      subscribeId: m.subscribeId,
-    });
+    await request.bidi.aborted;
   });
 
   it("unsubscribes when the subscribe signal aborts later", async () => {
     const { session, server } = await connect();
     const ac = new AbortController();
-    const { sub, id } = await subscribe(session, server, {
+    const { sub, request } = await subscribe(session, server, {
       signal: ac.signal,
     });
     ac.abort();
-    expect(await server.expect(MessageType.Unsubscribe)).toMatchObject({
-      subscribeId: id,
-    });
+    await request.bidi.aborted;
     expect((await sub.readable.getReader().read()).done).toBe(true);
   });
 
   it("rejects an already aborted subscribe signal", async () => {
-    const { session } = await connect();
+    const { session, server } = await connect();
     await expect(
-      session.subscribe("ns", "track", { signal: AbortSignal.abort() }),
+      session.subscribe(["ns"], "track", { signal: AbortSignal.abort() }),
     ).rejects.toMatchObject({ name: "AbortError" });
+    expect(server.transport.clientBidiStreams).toBe(0);
   });
 
-  it("closes the session and fails open subscriptions", async () => {
+  it("fails when the publisher sends FIN before responding", async () => {
+    const { session, server } = await connect();
+    const pending = session.subscribe(["ns"], "track");
+    const { request } = await server.acceptSubscribe();
+    request.fin();
+    await expect(pending).rejects.toThrow("before responding");
+    await request.bidi.finished;
+  });
+
+  it("fails when the publisher sends FIN before PUBLISH_DONE", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    request.fin();
+    await expect(sub.done).rejects.toThrow("before PUBLISH_DONE");
+    await expect(sub.readable.getReader().read()).rejects.toBeInstanceOf(
+      MoqError,
+    );
+  });
+
+  it("fails when the publisher resets the request stream", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    request.reset();
+    await expect(sub.done).rejects.toThrow("was reset");
+    expect(server.transport.closeInfo).toBeUndefined();
+  });
+
+  it.each([
+    ["a second SUBSCRIBE_OK", [subscribeOk(), subscribeOk()]],
+    [
+      "PUBLISH_DONE before SUBSCRIBE_OK",
+      [encodePublishDone({ statusCode: 0, streamCount: 0, reason: "" })],
+    ],
+    [
+      "PUBLISH_STATE_NOTIFY before SUBSCRIBE_OK",
+      [encodePublishStateNotify({})],
+    ],
+    [
+      "REQUEST_ERROR after SUBSCRIBE_OK",
+      [
+        subscribeOk(),
+        encodeRequestError({
+          errorCode: 0,
+          retryInterval: 0,
+          reason: "",
+          details: [],
+        }),
+      ],
+    ],
+    [
+      "REQUEST_OK",
+      [encodeFrame(ControlMessageType.RequestOk, (w) => w.writeVi64(0))],
+    ],
+    ["an unknown message", [encodeFrame(0x3f, () => {})]],
+    [
+      "a message after PUBLISH_DONE",
+      [
+        subscribeOk(),
+        encodePublishDone({ statusCode: 0, streamCount: 0, reason: "" }),
+        encodePublishStateNotify({}),
+      ],
+    ],
+  ])("closes with UNEXPECTED_MESSAGE on %s", async (_, messages) => {
+    const { session, server } = await connect();
+    session.subscribe(["ns"], "track").catch(() => {});
+    const { request } = await server.acceptSubscribe();
+    for (const m of messages) {
+      request.send(m);
+    }
+    await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+  });
+
+  it("closes with INVALID_PARAMETER on a parameter not allowed in SUBSCRIBE_OK", async () => {
+    const { session, server } = await connect();
+    session.subscribe(["ns"], "track").catch(() => {});
+    const { request } = await server.acceptSubscribe();
+    request.send(subscribeOk({ parameters: { subscriberPriority: 1 } }));
+    await expectClosedWith(session, SessionErrorCode.InvalidParameter);
+  });
+
+  it("applies PUBLISH_STATE_NOTIFY", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    request.send(
+      encodePublishStateNotify({
+        largestObject: { group: 8, object: 1 },
+        paused: true,
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(sub.largestObject).toEqual({ group: 8, object: 1 }),
+    );
+  });
+
+  it("closes with DUPLICATE_TRACK_ALIAS for another track", async () => {
+    const { session, server } = await connect();
+    await subscribe(session, server, {}, { trackAlias: 1 });
+    const same = session.subscribe(["ns"], "track");
+    (await server.acceptSubscribe()).request.send(
+      subscribeOk({ trackAlias: 1 }),
+    );
+    await same;
+    session.subscribe(["ns"], "other").catch(() => {});
+    (await server.acceptSubscribe()).request.send(
+      subscribeOk({ trackAlias: 1 }),
+    );
+    await expectClosedWith(session, SessionErrorCode.DuplicateTrackAlias);
+  });
+
+  it("allows reusing the track alias of an ended subscription", async () => {
+    const { session, server } = await connect();
+    const { sub } = await subscribe(session, server, {}, { trackAlias: 1 });
+    await sub.unsubscribe();
+    const pending = session.subscribe(["ns"], "other");
+    (await server.acceptSubscribe()).request.send(
+      subscribeOk({ trackAlias: 1 }),
+    );
+    await expect(pending).resolves.toMatchObject({ trackAlias: 1 });
+  });
+
+  it("calls the subscription's ongoaway on GOAWAY on its request stream", async () => {
+    const ongoaway = vi.fn();
+    const { session, server } = await connect();
+    const { request } = await subscribe(session, server, { ongoaway });
+    const goAway = encodeGoAway({ newSessionUri: "https://b/moq", timeout: 5 });
+    request.send(goAway);
+    await vi.waitFor(() =>
+      expect(ongoaway).toHaveBeenCalledWith("https://b/moq", 5),
+    );
+    request.send(goAway);
+    await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+  });
+
+  it("fails open subscriptions when the session closes", async () => {
     const { session, server } = await connect();
     const { sub } = await subscribe(session, server);
+    const pending = session.subscribe(["ns"], "track");
+    await server.acceptSubscribe();
     session.close(0x10, "bye");
-    await expect(session.closed).resolves.toEqual({
-      code: 0x10,
-      reason: "bye",
-    });
-    expect(server.transport.closeInfo).toEqual({
-      closeCode: 0x10,
-      reason: "bye",
-    });
     await expect(sub.done).rejects.toBeInstanceOf(SessionClosedError);
     await expect(sub.readable.getReader().read()).rejects.toBeInstanceOf(
       SessionClosedError,
     );
-    await expect(session.subscribe("ns", "track")).rejects.toBeInstanceOf(
-      SessionClosedError,
+    await expect(pending).rejects.toBeInstanceOf(SessionClosedError);
+  });
+});
+
+describe("Session incoming requests", () => {
+  function publish(requestId: number): Uint8Array {
+    return encodeFrame(ControlMessageType.Publish, (w) => {
+      w.writeVi64(requestId);
+      w.writeVi64(0);
+    });
+  }
+
+  it("rejects server requests with NOT_SUPPORTED", async () => {
+    const { session, server } = await connect();
+    const request = server.openRequest();
+    request.send(publish(1));
+    const m = parseRequestError(
+      await request.expect(ControlMessageType.RequestError),
     );
+    expect(m).toMatchObject({
+      errorCode: RequestErrorCode.NotSupported,
+      retryInterval: 0,
+    });
+    await request.bidi.finished;
+    request.fin();
+    session.close();
+    await expect(session.closed).resolves.toEqual({ code: 0, reason: "" });
   });
 
-  it("rejects a pending subscribe when the session closes", async () => {
+  it("closes with INVALID_REQUEST_ID on an even request ID", async () => {
     const { session, server } = await connect();
-    const pending = session.subscribe("ns", "track");
-    await server.expect(MessageType.Subscribe);
-    session.close();
-    await expect(pending).rejects.toBeInstanceOf(SessionClosedError);
+    server.openRequest().send(publish(2));
+    await expectClosedWith(session, SessionErrorCode.InvalidRequestId);
+  });
+
+  it("closes with INVALID_REQUEST_ID on a duplicate request ID", async () => {
+    const { session, server } = await connect();
+    const first = server.openRequest();
+    first.send(publish(3));
+    await first.expect(ControlMessageType.RequestError);
+    server.openRequest().send(publish(3));
+    await expectClosedWith(session, SessionErrorCode.InvalidRequestId);
+  });
+
+  it("closes with UNEXPECTED_MESSAGE on a non-request first message", async () => {
+    const { session, server } = await connect();
+    server.openRequest().send(subscribeOk());
+    await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+  });
+
+  it("closes with MALFORMED_MESSAGE on a request without Request ID", async () => {
+    const { session, server } = await connect();
+    server.openRequest().send(encodeFrame(ControlMessageType.Fetch, () => {}));
+    await expectClosedWith(session, SessionErrorCode.MalformedMessage);
   });
 });
 
@@ -1050,7 +1229,7 @@ describe("Session termination", () => {
       closeCode: 0x10,
       reason: "bye",
     });
-    await expect(session.subscribe("ns", "track")).rejects.toBeInstanceOf(
+    await expect(session.subscribe(["ns"], "track")).rejects.toBeInstanceOf(
       SessionClosedError,
     );
   });

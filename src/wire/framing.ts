@@ -57,14 +57,21 @@ export function parseBody<T>(body: Uint8Array, parse: (r: Reader) => T): T {
   return v;
 }
 
-// Encodes a control message with its body written by writeBody.
+// Encodes a control message with its body written by writeBody. Throws if
+// the body exceeds maxSize.
 export function encodeControlMessage(
   type: varint,
   writeBody: (w: Writer) => void,
+  maxSize = Infinity,
 ): Uint8Array {
   const body = new Writer();
   writeBody(body);
   const bytes = body.finish();
+  if (bytes.byteLength > maxSize) {
+    throw new RangeError(
+      `control message length ${bytes.byteLength} exceeds the peer limit of ${maxSize} bytes`,
+    );
+  }
   const w = new Writer(bytes.byteLength + 18);
   w.writeVi64(type);
   w.writeLengthPrefixedBytes(bytes);

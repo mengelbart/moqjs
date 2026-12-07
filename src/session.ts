@@ -1,22 +1,59 @@
 import { TruncatedError } from "./buffer";
 import { ControlStreamReader } from "./control_stream";
-import { MoqError, ProtocolError, SessionClosedError } from "./errors";
+import {
+  MoqError,
+  ProtocolError,
+  SessionClosedError,
+  SubscribeError,
+} from "./errors";
 import { noopLogger, sanitize } from "./logger";
 import type { Logger } from "./logger";
+import { RequestStream } from "./request_stream";
 import { StreamReader } from "./stream_reader";
-import type { SubscribeOptions, Subscription } from "./subscription";
+import {
+  GroupOrder,
+  PUBLISH_DONE_TIMEOUT_MS,
+  TrackSubscription,
+} from "./subscription";
+import type {
+  SubscribeFilter,
+  SubscribeOptions,
+  Subscription,
+  SubscriptionContext,
+} from "./subscription";
 import type { varint } from "./varint";
 import {
   ControlMessageType,
   MOQT_PROTOCOL,
+  REQUEST_MESSAGE_TYPES,
   encodeSetup,
   parseGoAway,
 } from "./wire/control";
 import type { SetupOptions } from "./wire/control";
 import { SessionErrorCode, WireError } from "./wire/errors";
+import { DEFAULT_MAX_CONTROL_MESSAGE_SIZE } from "./wire/framing";
 import type { ControlMessageFrame } from "./wire/framing";
+import { isOddType } from "./wire/key_value";
+import {
+  GroupOrder as WireGroupOrder,
+  LocationFilterType,
+} from "./wire/parameters";
+import type { LocationFilter, MessageParameters } from "./wire/parameters";
+import type { FullTrackName } from "./wire/primitives";
+import {
+  RequestErrorCode,
+  StreamErrorCode,
+  encodeRequestError,
+  encodeSubscribe,
+  parsePublishDone,
+  parsePublishStateNotify,
+  parseRequestError,
+  parseRequestId,
+  parseSubscribeOk,
+} from "./wire/request";
 import { StreamType, isSubgroupHeaderType } from "./wire/streams";
 import type {
+  BidirectionalStream,
   ReceiveStream,
   SendStream,
   Transport,
@@ -101,6 +138,81 @@ function controlStreamError(err: unknown): unknown {
   });
 }
 
+function toBytes(v: string | Uint8Array): Uint8Array {
+  return typeof v === "string" ? new TextEncoder().encode(v) : v;
+}
+
+function sameTrack(a: FullTrackName, b: FullTrackName): boolean {
+  const eq = (x: Uint8Array, y: Uint8Array) =>
+    x.byteLength === y.byteLength && x.every((v, i) => v === y[i]);
+  return (
+    eq(a.name, b.name) &&
+    a.namespace.length === b.namespace.length &&
+    a.namespace.every((f, i) => eq(f, b.namespace[i]!))
+  );
+}
+
+function formatTrack(t: FullTrackName): string {
+  const d = new TextDecoder();
+  return sanitize(
+    [...t.namespace.map((f) => d.decode(f)), d.decode(t.name)].join("/"),
+  );
+}
+
+function toLocationFilter(f: SubscribeFilter): LocationFilter {
+  switch (f.type) {
+    case "next-object":
+      return { type: LocationFilterType.NextObject };
+    case "latest-group":
+      return { type: LocationFilterType.RelativeStart, startGroup: 1 };
+    case "relative-start":
+      return {
+        type: LocationFilterType.RelativeStart,
+        startGroup: f.startGroup,
+      };
+    case "absolute-start":
+      return {
+        type: LocationFilterType.AbsoluteStart,
+        start: { group: f.startGroup, object: f.startObject },
+      };
+    case "absolute-start-group-end":
+      return {
+        type: LocationFilterType.AbsoluteStartGroupEnd,
+        start: { group: f.startGroup, object: f.startObject },
+        endGroup: f.endGroup,
+      };
+    case "absolute-range":
+      return {
+        type: LocationFilterType.AbsoluteRange,
+        start: { group: f.startGroup, object: f.startObject },
+        end: { group: f.endGroup, object: f.endObject },
+      };
+  }
+}
+
+function subscribeParameters(options: SubscribeOptions): MessageParameters {
+  const params: MessageParameters = {};
+  if (options.priority !== undefined) {
+    params.subscriberPriority = options.priority;
+  }
+  if (options.groupOrder === GroupOrder.Ascending) {
+    params.groupOrder = WireGroupOrder.Ascending;
+  } else if (options.groupOrder === GroupOrder.Descending) {
+    params.groupOrder = WireGroupOrder.Descending;
+  }
+  if (options.filter) {
+    params.locationFilter = toLocationFilter(options.filter);
+  }
+  return params;
+}
+
+function unexpected(type: varint, where: string): WireError {
+  return new WireError(
+    SessionErrorCode.UnexpectedMessage,
+    `unexpected message type ${type} ${where}`,
+  );
+}
+
 function checkProtocol(conn: Transport, logger: Logger) {
   const protocol = conn.protocol;
   if (protocol === undefined || protocol === "") {
@@ -129,6 +241,12 @@ export class Session {
   private peerControlStream?: ControlStreamReader;
   private serverSetup?: SetupOptions;
   private receivedGoAway = false;
+  private nextRequestId = 0;
+  private peerRequestIds = new Set<varint>();
+  private subscriptions = new Set<TrackSubscription>();
+  // Established subscriptions by Track Alias.
+  private aliases = new Map<varint, TrackSubscription[]>();
+  private subscriptionContext: SubscriptionContext;
   private closeError?: SessionClosedError;
   private resolveClosed!: (info: SessionCloseInfo) => void;
   private rejectClosed!: (err: unknown) => void;
@@ -155,6 +273,10 @@ export class Session {
       this.rejectEstablished = reject;
     });
     this.established.catch(() => {});
+    this.subscriptionContext = {
+      logger: this.logger,
+      remove: (sub) => this.removeSubscription(sub),
+    };
 
     conn.closed.then(
       (info) =>
@@ -175,6 +297,9 @@ export class Session {
     );
     this.readIncomingStreams().catch((err) =>
       this.logger.debug("incoming stream loop ended", err),
+    );
+    this.readIncomingRequests().catch((err) =>
+      this.logger.debug("incoming request loop ended", err),
     );
     this.readDatagrams().catch((err) =>
       this.logger.debug("datagram loop ended", err),
@@ -259,11 +384,11 @@ export class Session {
     this.terminate(new SessionClosedError(code, reason), true);
   }
 
-  // Subscribes to a track. Not implemented for draft-23 yet.
-  // eslint-disable-next-line @typescript-eslint/require-await
+  // Subscribes to a track. Strings are encoded as UTF-8. Resolves after
+  // SUBSCRIBE_OK, rejects with SubscribeError on REQUEST_ERROR.
   async subscribe(
-    trackNamespace: string,
-    trackName: string,
+    trackNamespace: (string | Uint8Array)[],
+    trackName: string | Uint8Array,
     options: SubscribeOptions = {},
   ): Promise<Subscription> {
     if (this.closeError) {
@@ -273,9 +398,231 @@ export class Session {
     if (this.receivedGoAway) {
       throw new MoqError("session is going away");
     }
-    throw new MoqError(
-      `cannot subscribe to ${sanitize(trackNamespace)}/${sanitize(trackName)}: SUBSCRIBE is not implemented for ${MOQT_PROTOCOL} yet`,
+    const track: FullTrackName = {
+      namespace: trackNamespace.map(toBytes),
+      name: toBytes(trackName),
+    };
+    const requestId = this.nextRequestId;
+    const message = encodeSubscribe(
+      { requestId, track, parameters: subscribeParameters(options) },
+      this.peerMaxControlMessageSize,
     );
+    this.nextRequestId += 2;
+
+    let stream: BidirectionalStream;
+    try {
+      stream = await this.conn.createBidirectionalStream();
+    } catch (err) {
+      throw (this.closeError as SessionClosedError | undefined) ?? err;
+    }
+    const request = new RequestStream(stream);
+    const sub = new TrackSubscription(
+      requestId,
+      track.namespace,
+      track.name,
+      request,
+      this.subscriptionContext,
+    );
+    // The session may have closed while the stream was opened.
+    const closeError = this.closeError as SessionClosedError | undefined;
+    if (closeError) {
+      request.cancel(StreamErrorCode.SessionClosed);
+      throw closeError;
+    }
+    this.subscriptions.add(sub);
+    this.logger.debug(
+      `subscribing to ${formatTrack(track)} with request ${requestId}`,
+    );
+    request
+      .write(message)
+      .catch((err) =>
+        this.afterTransportEvents(() =>
+          sub.fail(
+            this.closeError ??
+              new MoqError("failed to send SUBSCRIBE", { cause: err }),
+          ),
+        ),
+      );
+    this.runSubscription(sub, track, options).catch((err) =>
+      this.afterTransportEvents(() => this.fail(err)),
+    );
+
+    const signal = options.signal;
+    if (signal) {
+      const onAbort = () => sub.cancel(abortReason(signal));
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+        sub.done
+          .catch(() => {})
+          .finally(() => signal.removeEventListener("abort", onAbort));
+      }
+    }
+    await sub.ready;
+    return sub;
+  }
+
+  // Message size limit from the server's SETUP.
+  private get peerMaxControlMessageSize(): number {
+    return Number(
+      this.serverSetup?.maxControlMessageSize ??
+        DEFAULT_MAX_CONTROL_MESSAGE_SIZE,
+    );
+  }
+
+  // Reads the responses on a SUBSCRIBE request stream (§6.4.2, §9.7, §9.9).
+  private async runSubscription(
+    sub: TrackSubscription,
+    track: FullTrackName,
+    options: SubscribeOptions,
+  ) {
+    const request = sub.request;
+    let phase: "response" | "established" | "done" = "response";
+    let receivedGoAway = false;
+    for (;;) {
+      let frame: ControlMessageFrame | null;
+      try {
+        frame = await request.read();
+      } catch (err) {
+        if (err instanceof WireError) {
+          throw err;
+        }
+        if (!request.cancelled) {
+          this.afterTransportEvents(() =>
+            sub.fail(
+              this.closeError ??
+                new MoqError(`request ${sub.requestId} was reset`, {
+                  cause: err,
+                }),
+            ),
+          );
+        }
+        return;
+      }
+      if (request.cancelled) {
+        return;
+      }
+      if (frame === null) {
+        if (phase !== "done") {
+          sub.fail(
+            new MoqError(
+              `publisher closed request ${sub.requestId} before ${phase === "response" ? "responding" : "PUBLISH_DONE"}`,
+            ),
+          );
+        }
+        await request.finish();
+        return;
+      }
+      switch (frame.type) {
+        case ControlMessageType.GoAway: {
+          if (receivedGoAway) {
+            throw new WireError(
+              SessionErrorCode.UnexpectedMessage,
+              `received a second GOAWAY on request ${sub.requestId}`,
+            );
+          }
+          receivedGoAway = true;
+          const m = parseGoAway(frame.body);
+          this.logger.info(
+            `received GOAWAY on request ${sub.requestId} to ${sanitize(m.newSessionUri)} with timeout ${m.timeout} ms`,
+          );
+          try {
+            options.ongoaway?.(m.newSessionUri, m.timeout);
+          } catch (err) {
+            this.logger.error("ongoaway handler threw", err);
+          }
+          break;
+        }
+        case ControlMessageType.SubscribeOk: {
+          if (phase !== "response") {
+            throw unexpected(frame.type, `on request ${sub.requestId}`);
+          }
+          phase = "established";
+          const m = parseSubscribeOk(frame.body);
+          this.registerAlias(m.trackAlias, sub, track);
+          this.logger.debug(
+            `request ${sub.requestId} established with track alias ${m.trackAlias}`,
+          );
+          sub.onSubscribeOk(m);
+          break;
+        }
+        case ControlMessageType.RequestError: {
+          if (phase !== "response") {
+            throw unexpected(frame.type, `on request ${sub.requestId}`);
+          }
+          phase = "done";
+          const m = parseRequestError(frame.body);
+          const err = new SubscribeError(m);
+          this.logger.info(`request ${sub.requestId} failed: ${err.message}`);
+          sub.fail(err);
+          break;
+        }
+        case ControlMessageType.PublishDone: {
+          if (phase !== "established") {
+            throw unexpected(frame.type, `on request ${sub.requestId}`);
+          }
+          phase = "done";
+          const m = parsePublishDone(frame.body);
+          this.logger.debug(
+            `request ${sub.requestId} done with status ${m.statusCode}: ${sanitize(m.reason)}`,
+          );
+          sub.onPublishDone(m, PUBLISH_DONE_TIMEOUT_MS);
+          break;
+        }
+        case ControlMessageType.PublishStateNotify: {
+          if (phase !== "established") {
+            throw unexpected(frame.type, `on request ${sub.requestId}`);
+          }
+          const m = parsePublishStateNotify(frame.body);
+          if (m.largestObject) {
+            sub.largestObject = m.largestObject;
+          }
+          this.logger.debug(
+            `request ${sub.requestId} state changed${m.paused !== undefined ? `, paused: ${m.paused}` : ""}`,
+          );
+          break;
+        }
+        default:
+          throw unexpected(frame.type, `on request ${sub.requestId}`);
+      }
+    }
+  }
+
+  // Associates an established subscription with its Track Alias (§3.1.3).
+  private registerAlias(
+    alias: varint,
+    sub: TrackSubscription,
+    track: FullTrackName,
+  ) {
+    const subs = this.aliases.get(alias) ?? [];
+    for (const other of subs) {
+      if (
+        !sameTrack(
+          { namespace: other.trackNamespace, name: other.trackName },
+          track,
+        )
+      ) {
+        throw new WireError(
+          SessionErrorCode.DuplicateTrackAlias,
+          `track alias ${alias} is already used by another track`,
+        );
+      }
+    }
+    subs.push(sub);
+    this.aliases.set(alias, subs);
+  }
+
+  private removeSubscription(sub: TrackSubscription) {
+    this.subscriptions.delete(sub);
+    const subs = this.aliases.get(sub.trackAlias);
+    const i = subs?.indexOf(sub) ?? -1;
+    if (subs && i >= 0) {
+      subs.splice(i, 1);
+      if (subs.length === 0) {
+        this.aliases.delete(sub.trackAlias);
+      }
+    }
   }
 
   // Sends SETUP and resolves once the server's SETUP arrived.
@@ -313,6 +660,9 @@ export class Session {
       `session closed with code ${err.code}: ${sanitize(err.reason)}`,
     );
     this.rejectEstablished(err.cause ?? err);
+    for (const sub of [...this.subscriptions]) {
+      sub.fail(err);
+    }
     try {
       this.conn.close({ closeCode: err.code, reason: err.reason });
     } catch {
@@ -435,6 +785,65 @@ export class Session {
     } catch (err) {
       this.logger.error("ongoaway handler threw", err);
     }
+  }
+
+  private async readIncomingRequests() {
+    const reader = this.conn.incomingBidirectionalStreams.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        return;
+      }
+      this.rejectIncomingRequest(value).catch((err) =>
+        this.afterTransportEvents(() => this.fail(err)),
+      );
+    }
+  }
+
+  // Answers a server-initiated request with REQUEST_ERROR (§6.4.2.3).
+  private async rejectIncomingRequest(stream: BidirectionalStream) {
+    const request = new RequestStream(stream);
+    let frame: ControlMessageFrame | null;
+    try {
+      frame = await request.read();
+    } catch (err) {
+      if (err instanceof WireError) {
+        throw err;
+      }
+      this.logger.debug("incoming request stream failed", err);
+      request.cancel(StreamErrorCode.Cancelled);
+      return;
+    }
+    if (frame === null) {
+      await request.finish();
+      return;
+    }
+    if (!REQUEST_MESSAGE_TYPES.has(frame.type)) {
+      request.cancel(StreamErrorCode.Cancelled);
+      throw unexpected(frame.type, "at the start of a request stream");
+    }
+    const requestId = parseRequestId(frame.body);
+    if (!isOddType(requestId) || this.peerRequestIds.has(requestId)) {
+      request.cancel(StreamErrorCode.Cancelled);
+      throw new WireError(
+        SessionErrorCode.InvalidRequestId,
+        `invalid request ID ${requestId} from server`,
+      );
+    }
+    this.peerRequestIds.add(requestId);
+    this.logger.debug(
+      `rejecting unsupported request ${requestId} of type ${frame.type}`,
+    );
+    await request.write(
+      encodeRequestError({
+        errorCode: RequestErrorCode.NotSupported,
+        retryInterval: 0,
+        reason: "not supported",
+        details: [],
+      }),
+    );
+    await request.finish();
+    await request.discard();
   }
 
   private async readDatagrams() {

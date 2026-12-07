@@ -19,9 +19,17 @@ export interface Transport {
   // Negotiated application protocol, undefined if the browser lacks support.
   readonly protocol?: string;
   readonly closed: Promise<WebTransportCloseInfo>;
+  readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStream>;
   readonly incomingUnidirectionalStreams: ReadableStream<ReceiveStream>;
   readonly datagrams: { readonly readable: ReadableStream<Uint8Array> };
   createBidirectionalStream(): Promise<BidirectionalStream>;
   createUnidirectionalStream(): Promise<SendStream>;
   close(closeInfo?: WebTransportCloseInfo): void;
+}
+
+// Reason for aborting or cancelling a stream with an application error code.
+export function streamError(code?: number): unknown {
+  return code !== undefined && typeof WebTransportError === "function"
+    ? new WebTransportError("stream cancelled", { streamErrorCode: code })
+    : code;
 }

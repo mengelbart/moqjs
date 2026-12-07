@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Reader, TruncatedError } from "./buffer";
+import { Reader, TruncatedError, Writer } from "./buffer";
 import { SessionErrorCode, WireError } from "./errors";
 import {
   DEFAULT_MAX_CONTROL_MESSAGE_SIZE,
@@ -60,6 +60,12 @@ describe("control message framing", () => {
       () => parseBody(hex("80"), (r) => r.readVi64()),
       SessionErrorCode.MalformedMessage,
     );
+  });
+
+  it("rejects encoding a body larger than maxSize", () => {
+    const write = (w: Writer) => w.writeBytes(new Uint8Array(5));
+    expect(encodeControlMessage(1, write, 5).byteLength).toBe(7);
+    expect(() => encodeControlMessage(1, write, 4)).toThrow(RangeError);
   });
 
   it("passes other errors through", () => {

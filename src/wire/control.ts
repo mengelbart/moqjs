@@ -8,11 +8,38 @@ import type { varint } from "./vi64";
 // WebTransport protocol identifier for draft-ietf-moq-transport-23 (§6.2).
 export const MOQT_PROTOCOL = "moqt-23";
 
-// Control message types used on the control stream (§9).
+// Control message types (§9).
 export const ControlMessageType = {
+  RequestUpdate: 0x2,
+  Subscribe: 0x3,
+  SubscribeOk: 0x4,
+  RequestError: 0x5,
+  PublishNamespace: 0x6,
+  RequestOk: 0x7,
+  Namespace: 0x8,
+  PublishDone: 0xb,
+  TrackStatus: 0xd,
+  NamespaceDone: 0xe,
+  PublishSkipped: 0xf,
   GoAway: 0x10,
+  Fetch: 0x16,
+  Publish: 0x1d,
+  PublishStateNotify: 0x22,
+  SubscribeNamespace: 0x50,
+  SubscribeTracks: 0x51,
   Setup: 0x2f00,
 } as const;
+
+// Messages that open a request stream and start with a Request ID (§9).
+export const REQUEST_MESSAGE_TYPES: ReadonlySet<varint> = new Set([
+  ControlMessageType.Subscribe,
+  ControlMessageType.PublishNamespace,
+  ControlMessageType.TrackStatus,
+  ControlMessageType.Fetch,
+  ControlMessageType.Publish,
+  ControlMessageType.SubscribeNamespace,
+  ControlMessageType.SubscribeTracks,
+]);
 
 // Setup Option types (§16.4).
 export const SetupOptionType = {

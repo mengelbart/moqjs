@@ -1,10 +1,14 @@
-import type { ObjectDatagram, ObjectMsg } from "./data_messages";
-import { MoqError, ProtocolError } from "./errors";
+import { MoqError } from "./errors";
 import type { Logger } from "./logger";
+import type { RequestStream } from "./request_stream";
 import type { varint } from "./varint";
+import type { KeyValuePair } from "./wire/key_value";
+import type { Location, TrackNamespace } from "./wire/primitives";
+import type { PublishDone, SubscribeOk } from "./wire/request";
+import { StreamErrorCode } from "./wire/request";
 
-// Time to wait for SUBSCRIBE_DONE after UNSUBSCRIBE before ending locally
-export const UNSUBSCRIBE_TIMEOUT_MS = 5000;
+// Time to wait for late objects after PUBLISH_DONE before ending.
+export const PUBLISH_DONE_TIMEOUT_MS = 5000;
 
 // Objects buffered in a subscription's readable before backpressure applies.
 const READABLE_HIGH_WATER_MARK = 16;
@@ -17,14 +21,6 @@ export enum ObjectStatus {
   // In draft-05 this also ends the current group.
   EndOfTrack = "end-of-track",
 }
-
-const objectStatusFromWire: ReadonlyMap<varint, ObjectStatus> = new Map([
-  [0, ObjectStatus.Normal],
-  [1, ObjectStatus.ObjectDoesNotExist],
-  [2, ObjectStatus.GroupDoesNotExist],
-  [3, ObjectStatus.EndOfGroup],
-  [4, ObjectStatus.EndOfTrack],
-]);
 
 export interface MoqObject {
   groupId: varint;
@@ -42,10 +38,19 @@ export enum GroupOrder {
   Descending = "descending",
 }
 
+// Location Filter (§9.19.9). Groups and objects are absolute except for
+// relative-start, which starts startGroup - 1 groups before the largest group.
 export type SubscribeFilter =
+  | { type: "next-object" }
   | { type: "latest-group" }
-  | { type: "latest-object" }
+  | { type: "relative-start"; startGroup: varint }
   | { type: "absolute-start"; startGroup: varint; startObject: varint }
+  | {
+      type: "absolute-start-group-end";
+      startGroup: varint;
+      startObject: varint;
+      endGroup: varint;
+    }
   | {
       type: "absolute-range";
       startGroup: varint;
@@ -55,74 +60,75 @@ export type SubscribeFilter =
     };
 
 export interface SubscribeOptions {
-  // Subscriber priority, 0 is the highest. Defaults to 0.
+  // Subscriber priority, 0 is the highest. The publisher uses 128 if unset.
   priority?: number;
-  // Defaults to GroupOrder.Ascending.
+  // Defaults to GroupOrder.Publisher.
   groupOrder?: GroupOrder;
-  // Defaults to { type: "latest-group" }.
+  // Without a filter the publisher sends all objects.
   filter?: SubscribeFilter;
   // Aborting rejects a pending subscribe or unsubscribes an active one.
   signal?: AbortSignal;
+  // Called on GOAWAY on this request with the URI to re-subscribe at, empty
+  // for the current one, and the publisher's timeout in milliseconds.
+  ongoaway?: (newSessionUri: string, timeout: varint) => void;
 }
 
-// How a subscription ended, from SUBSCRIBE_DONE or a local unsubscribe.
+// How a subscription ended. statusCode and streamCount come from
+// PUBLISH_DONE and are absent after a local unsubscribe.
 export interface SubscriptionDone {
-  statusCode: varint;
+  statusCode?: varint;
+  streamCount?: varint;
   // Unsanitized peer text.
   reason: string;
-  finalGroup?: varint;
-  finalObject?: varint;
 }
 
 export interface Subscription {
-  readonly trackNamespace: string;
-  readonly trackName: string;
+  readonly trackNamespace: TrackNamespace;
+  readonly trackName: Uint8Array;
+  // Track Alias chosen by the publisher in SUBSCRIBE_OK.
+  readonly trackAlias: varint;
+  // Milliseconds after which the publisher ends the subscription, 0 if never.
+  readonly expires: varint;
+  // Largest Object at the publisher when it sent SUBSCRIBE_OK, if any.
+  readonly largestObject?: Location;
+  readonly trackProperties: KeyValuePair[];
   // Objects of the track. Cancelling it unsubscribes.
   readonly readable: ReadableStream<MoqObject>;
-  // Resolves when the subscription ends, rejects if the session fails first.
+  // Resolves when the subscription ends, rejects if it fails.
   readonly done: Promise<SubscriptionDone>;
-  // Sends UNSUBSCRIBE, closes readable and resolves once done settles.
+  // Cancels the request stream, closes readable and resolves once done settles.
   unsubscribe(): Promise<void>;
-}
-
-export function toMoqObject(m: ObjectMsg | ObjectDatagram): MoqObject {
-  const status = objectStatusFromWire.get(m.objectStatus);
-  if (status === undefined) {
-    throw new ProtocolError(`invalid object status: ${m.objectStatus}`);
-  }
-  return {
-    groupId: m.groupId,
-    objectId: m.objectId,
-    status,
-    publisherPriority: m.publisherPriority,
-    payload: m.objectPayload,
-  };
 }
 
 export interface SubscriptionContext {
   logger: Logger;
-  sendUnsubscribe(subscribeId: number): Promise<void>;
-  remove(subscribeId: number): void;
+  remove(sub: TrackSubscription): void;
 }
 
-type State = "pending" | "active" | "unsubscribing" | "ended";
+type State = "pending" | "active" | "draining" | "ended";
 
 export class TrackSubscription implements Subscription {
-  readonly id: number;
-  readonly trackNamespace: string;
-  readonly trackName: string;
+  readonly requestId: varint;
+  readonly trackNamespace: TrackNamespace;
+  readonly trackName: Uint8Array;
+  readonly request: RequestStream;
   readonly readable: ReadableStream<MoqObject>;
   readonly done: Promise<SubscriptionDone>;
   // Settles on SUBSCRIBE_OK or when the subscription fails before it.
   readonly ready: Promise<void>;
+  trackAlias: varint = 0;
+  expires: varint = 0;
+  largestObject?: Location;
+  trackProperties: KeyValuePair[] = [];
   private state: State = "pending";
   private ctx: SubscriptionContext;
   private controller!: ReadableStreamDefaultController<MoqObject>;
   private readableOpen = true;
   private waiters: (() => void)[] = [];
   private activeStreams = 0;
-  // Set when SUBSCRIBE_DONE arrives while streams are still delivering.
-  private pendingDone?: SubscriptionDone;
+  private finishedStreams = 0;
+  // Set by PUBLISH_DONE while late objects may still arrive.
+  private publishDone?: PublishDone;
   private timer?: ReturnType<typeof setTimeout>;
   private resolveReady!: () => void;
   private rejectReady!: (err: unknown) => void;
@@ -130,14 +136,16 @@ export class TrackSubscription implements Subscription {
   private rejectDone!: (err: unknown) => void;
 
   constructor(
-    id: number,
-    trackNamespace: string,
-    trackName: string,
+    requestId: varint,
+    trackNamespace: TrackNamespace,
+    trackName: Uint8Array,
+    request: RequestStream,
     ctx: SubscriptionContext,
   ) {
-    this.id = id;
+    this.requestId = requestId;
     this.trackNamespace = trackNamespace;
     this.trackName = trackName;
+    this.request = request;
     this.ctx = ctx;
     this.ready = new Promise((resolve, reject) => {
       this.resolveReady = resolve;
@@ -166,13 +174,15 @@ export class TrackSubscription implements Subscription {
 
   // True while objects for this subscription are delivered.
   get accepting(): boolean {
-    return (
-      (this.state === "pending" || this.state === "active") && this.readableOpen
-    );
+    return this.state !== "ended" && this.readableOpen;
   }
 
   get ended(): boolean {
     return this.state === "ended";
+  }
+
+  get established(): boolean {
+    return this.state === "active" || this.state === "draining";
   }
 
   unsubscribe(): Promise<void> {
@@ -183,45 +193,46 @@ export class TrackSubscription implements Subscription {
     );
   }
 
-  // Unsubscribes, a pending subscribe rejects with reason.
+  // Cancels the request stream and ends the subscription, a pending
+  // subscribe rejects with reason.
   cancel(reason?: unknown) {
-    if (this.state === "unsubscribing" || this.state === "ended") {
+    if (this.state === "ended") {
       return;
     }
     if (this.state === "pending") {
       this.rejectReady(reason ?? new MoqError("unsubscribed"));
     }
-    this.state = "unsubscribing";
-    this.closeReadable();
-    this.ctx.sendUnsubscribe(this.id).catch((err) => {
-      this.ctx.logger.debug(`failed to send UNSUBSCRIBE ${this.id}`, err);
-    });
-    this.timer = setTimeout(
-      () => this.end({ statusCode: 0, reason: "unsubscribed" }),
-      UNSUBSCRIBE_TIMEOUT_MS,
-    );
+    this.request.cancel(StreamErrorCode.Cancelled);
+    this.end(this.publishDone ?? { reason: "unsubscribed" });
   }
 
-  onSubscribeOk() {
-    if (this.state === "pending") {
-      this.state = "active";
-      this.resolveReady();
+  onSubscribeOk(m: SubscribeOk) {
+    if (this.state !== "pending") {
+      return;
     }
+    this.state = "active";
+    this.trackAlias = m.trackAlias;
+    this.expires = m.parameters.expires ?? 0;
+    this.largestObject = m.parameters.largestObject;
+    this.trackProperties = m.trackProperties;
+    this.resolveReady();
   }
 
-  onSubscribeDone(d: SubscriptionDone) {
-    if (this.state === "pending") {
-      this.rejectReady(new MoqError("subscription ended before SUBSCRIBE_OK"));
+  // Ends the subscription once all streams finished or after timeoutMs.
+  onPublishDone(d: PublishDone, timeoutMs: number) {
+    if (this.state !== "active") {
+      return;
     }
-    if (this.state === "unsubscribing" || this.activeStreams <= 0) {
+    this.state = "draining";
+    this.publishDone = d;
+    if (this.streamsComplete()) {
       this.end(d);
       return;
     }
-    this.pendingDone = d;
+    this.timer = setTimeout(() => this.end(d), timeoutMs);
   }
 
-  // Ends the subscription with an error, used for SUBSCRIBE_ERROR and
-  // session termination.
+  // Ends the subscription with an error.
   fail(err: unknown) {
     if (this.state === "ended") {
       return;
@@ -235,7 +246,7 @@ export class TrackSubscription implements Subscription {
       this.controller.error(err);
     }
     this.wake();
-    this.ctx.remove(this.id);
+    this.ctx.remove(this);
   }
 
   streamStarted() {
@@ -244,8 +255,9 @@ export class TrackSubscription implements Subscription {
 
   streamFinished() {
     this.activeStreams--;
-    if (this.pendingDone && this.activeStreams <= 0) {
-      this.end(this.pendingDone);
+    this.finishedStreams++;
+    if (this.state === "draining" && this.streamsComplete()) {
+      this.end(this.publishDone!);
     }
   }
 
@@ -269,11 +281,19 @@ export class TrackSubscription implements Subscription {
     }
     if ((this.controller.desiredSize ?? 0) <= 0) {
       this.ctx.logger.debug(
-        `dropping datagram for subscription ${this.id}, readable is full`,
+        `dropping datagram for request ${this.requestId}, readable is full`,
       );
       return;
     }
     this.controller.enqueue(o);
+  }
+
+  private streamsComplete(): boolean {
+    return (
+      this.activeStreams <= 0 &&
+      this.publishDone !== undefined &&
+      this.finishedStreams >= this.publishDone.streamCount
+    );
   }
 
   private end(d: SubscriptionDone) {
@@ -282,10 +302,9 @@ export class TrackSubscription implements Subscription {
     }
     this.state = "ended";
     clearTimeout(this.timer);
-    this.pendingDone = undefined;
     this.closeReadable();
     this.resolveDone(d);
-    this.ctx.remove(this.id);
+    this.ctx.remove(this);
   }
 
   private closeReadable() {

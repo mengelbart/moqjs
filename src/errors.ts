@@ -1,5 +1,6 @@
 import { sanitize } from "./logger";
 import type { varint } from "./varint";
+import type { Redirect, RequestError } from "./wire/request";
 
 export class MoqError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -16,16 +17,27 @@ export class ProtocolError extends MoqError {
   }
 }
 
-// The publisher rejected a subscription. reason is the unsanitized peer text.
+// The publisher rejected a subscription with REQUEST_ERROR. reason is the
+// unsanitized peer text.
 export class SubscribeError extends MoqError {
   readonly code: varint;
+  // Minimum time in milliseconds before retrying, plus one. 0 means do not retry.
+  readonly retryInterval: varint;
   readonly reason: string;
+  // Where to retry, for code REDIRECT.
+  readonly redirect?: Redirect;
+  // Mandatory Track Properties the publisher does not understand, for code
+  // UNSUPPORTED_EXTENSION.
+  readonly unsupportedProperties?: varint[];
 
-  constructor(code: varint, reason: string) {
-    super(`subscribe error ${code}: ${sanitize(reason)}`);
+  constructor(e: RequestError) {
+    super(`subscribe error ${e.errorCode}: ${sanitize(e.reason)}`);
     this.name = "SubscribeError";
-    this.code = code;
-    this.reason = reason;
+    this.code = e.errorCode;
+    this.retryInterval = e.retryInterval;
+    this.reason = e.reason;
+    this.redirect = e.redirect;
+    this.unsupportedProperties = e.unsupportedProperties;
   }
 }
 

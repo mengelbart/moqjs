@@ -4,13 +4,13 @@ TypeScript client for Media over QUIC Transport (MoQT) over WebTransport.
 
 - Targets [draft-ietf-moq-transport-23](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-23).
   The migration from draft-05 is in progress: session setup, the control
-  streams and GOAWAY follow draft-23. SUBSCRIBE and object delivery are not
-  implemented yet, `session.subscribe()` rejects until they are. The
-  subscription API below describes the draft-05 behavior.
+  streams, GOAWAY and SUBSCRIBE on request streams follow draft-23. Object
+  delivery is not implemented yet, so a subscription's readable receives no
+  objects and incoming data streams are dropped.
 - Subscriber only: the library subscribes to tracks and receives objects. It
   does not announce or publish tracks.
-- Objects are received on unidirectional streams (`OBJECT_STREAM`,
-  `STREAM_HEADER_TRACK`, `STREAM_HEADER_GROUP`) and as `OBJECT_DATAGRAM`s.
+- Requests the server initiates (for example `PUBLISH`) are rejected with
+  `REQUEST_ERROR` `NOT_SUPPORTED`.
 
 ## Requirements
 
@@ -36,6 +36,7 @@ npm install @mengelbart/moqjs
 import {
   GroupOrder,
   ObjectStatus,
+  RequestErrorCode,
   Session,
   SubscribeError,
 } from "@mengelbart/moqjs";
@@ -49,11 +50,12 @@ const session = await Session.connect("https://relay.example.com/moq", {
 });
 
 try {
-  const sub = await session.subscribe("live/channel", "video", {
+  const sub = await session.subscribe(["live", "channel"], "video", {
     priority: 0,
     groupOrder: GroupOrder.Ascending,
     filter: { type: "latest-group" },
   });
+  console.log("track alias", sub.trackAlias, "largest", sub.largestObject);
 
   const reader = sub.readable.getReader();
   for (;;) {
@@ -65,11 +67,14 @@ try {
       console.log(object.groupId, object.objectId, object.payload.byteLength);
     }
   }
-  // The readable ends after SUBSCRIBE_DONE or unsubscribe().
+  // The readable ends after PUBLISH_DONE or unsubscribe().
   console.log("subscription done", await sub.done);
 } catch (err) {
   if (err instanceof SubscribeError) {
     console.error("subscribe rejected", err.code, err.reason);
+    if (err.code === RequestErrorCode.Redirect) {
+      console.log("retry at", err.redirect);
+    }
   }
 }
 
@@ -87,20 +92,37 @@ await session.closed;
   `implementation` and `maxControlMessageSize`.
 - `ongoaway(newSessionUri, timeout)` is called on GOAWAY. Without it the
   session closes. `subscribe` rejects after a GOAWAY.
-- `session.subscribe(trackNamespace, trackName, options?)` resolves with a
-  `Subscription` after `SUBSCRIBE_OK` and rejects with a `SubscribeError` on
-  `SUBSCRIBE_ERROR`. Options: `priority` (default `0`), `groupOrder` (default
-  `GroupOrder.Ascending`), `filter` (default `{ type: "latest-group" }`, also
-  `latest-object`, `absolute-start` and `absolute-range` with start and end
-  group and object) and `signal`.
+- `session.subscribe(trackNamespace, trackName, options?)` opens a request
+  stream, sends `SUBSCRIBE`, resolves with a `Subscription` after
+  `SUBSCRIBE_OK` and rejects with a `SubscribeError` on `REQUEST_ERROR`. The
+  namespace is a tuple of fields, fields and name are strings (encoded as
+  UTF-8) or bytes. Options, all optional:
+  - `priority`: subscriber priority 0 to 255, the publisher uses 128 if unset.
+  - `groupOrder`: `GroupOrder.Ascending` or `Descending`, default
+    `GroupOrder.Publisher`.
+  - `filter`: `next-object`, `latest-group`, `relative-start` (`startGroup`),
+    `absolute-start` (`startGroup`, `startObject`), `absolute-start-group-end`
+    (adds `endGroup`) or `absolute-range` (adds `endGroup`, `endObject`).
+    Without a filter the publisher sends all objects.
+  - `signal`: aborting rejects a pending subscribe or unsubscribes.
+  - `ongoaway(newSessionUri, timeout)`: called on `GOAWAY` on the request
+    stream.
+- `SubscribeError` carries `code` (see `RequestErrorCode`), `retryInterval`,
+  `reason`, `redirect` for `REDIRECT` and `unsupportedProperties` for
+  `UNSUPPORTED_EXTENSION`.
+- `Subscription` exposes `trackAlias`, `expires`, `largestObject` and
+  `trackProperties` from `SUBSCRIBE_OK`.
 - `Subscription.readable` is a `ReadableStream<MoqObject>`. Each object has
   `groupId`, `objectId`, `status`, `publisherPriority` and `payload`.
   Cancelling the readable unsubscribes.
-- `Subscription.unsubscribe()` sends `UNSUBSCRIBE`, closes the readable and
-  resolves once the subscription has ended.
-- `Subscription.done` resolves with the status code and reason of
-  `SUBSCRIBE_DONE` and rejects with a `SessionClosedError` if the session ends
-  first.
+- `Subscription.unsubscribe()` cancels the request stream (`RESET_STREAM` and
+  `STOP_SENDING`), closes the readable and resolves once the subscription has
+  ended.
+- `Subscription.done` resolves with the `statusCode` (see `PublishDoneCode`),
+  `streamCount` and `reason` of `PUBLISH_DONE`, or with only a `reason` after
+  `unsubscribe()`. After `PUBLISH_DONE` it waits up to 5 seconds for late data
+  streams. It rejects if the publisher resets the request stream or the
+  session ends first.
 - `session.close(code?, reason?)` closes the session. `session.closed`
   resolves when the session closes cleanly and rejects with a
   `SessionClosedError` if it fails.
