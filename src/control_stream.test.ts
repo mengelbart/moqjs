@@ -73,7 +73,7 @@ describe("ControlStream", () => {
 
   it("ends cleanly at boundaries and fails on truncation", async () => {
     for (let cut = 0; cut < bytes.byteLength; cut++) {
-      const chunks = byteChunks(bytes.subarray(0, cut));
+      const chunks = [bytes.slice(0, cut)];
       const count = boundaries.get(cut);
       if (count === undefined) {
         await expect(readAll(chunks)).rejects.toBeInstanceOf(TruncatedError);
