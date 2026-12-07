@@ -1,4 +1,3 @@
-import { TruncatedError } from "../buffer";
 import { SessionErrorCode, WireError } from "./errors";
 import {
   readVi64,
@@ -8,7 +7,17 @@ import {
 } from "./vi64";
 import type { varint } from "./vi64";
 
-export { TruncatedError } from "../buffer";
+// Thrown when input ends before a value is complete. needed is the number of
+// bytes, counted from the start of the input, required to continue.
+export class TruncatedError extends Error {
+  readonly needed: number;
+
+  constructor(needed: number, message = "stream closed") {
+    super(message);
+    this.name = "TruncatedError";
+    this.needed = needed;
+  }
+}
 
 // Throws FIELD_LENGTH_EXCEEDED if length exceeds max, else returns it as a number.
 export function checkFieldLength(

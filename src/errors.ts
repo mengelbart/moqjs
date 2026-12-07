@@ -1,5 +1,5 @@
 import { sanitize } from "./logger";
-import type { varint } from "./varint";
+import type { varint } from "./wire/vi64";
 import type { Redirect, RequestError } from "./wire/request";
 
 export class MoqError extends Error {

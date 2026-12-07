@@ -23,7 +23,7 @@ export class ControlStreamReader {
 
   // Reads the SETUP body that follows the stream type.
   async readSetup(): Promise<SetupOptions> {
-    const body = await this.reader.readWire((r) =>
+    const body = await this.reader.read((r) =>
       readControlMessageBody(r, DEFAULT_MAX_CONTROL_MESSAGE_SIZE),
     );
     return parseServerSetup(body);
@@ -34,9 +34,7 @@ export class ControlStreamReader {
     if (await this.reader.atEof()) {
       return null;
     }
-    return this.reader.readWire((r) =>
-      readControlMessageFrame(r, this.maxSize),
-    );
+    return this.reader.read((r) => readControlMessageFrame(r, this.maxSize));
   }
 
   async cancel(code?: number): Promise<void> {

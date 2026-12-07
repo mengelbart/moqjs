@@ -15,7 +15,7 @@ export {
   SubscribeError,
 } from "./errors";
 export type { Logger } from "./logger";
-export type { varint } from "./varint";
+export type { varint } from "./wire/vi64";
 export type { KeyValuePair } from "./wire/key_value";
 export type { Location, TrackNamespace } from "./wire/primitives";
 export { PublishDoneCode, RequestErrorCode } from "./wire/request";

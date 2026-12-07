@@ -1,6 +1,4 @@
-import { BufferReader, TruncatedError, checkLength } from "./buffer";
-import type { varint } from "./varint";
-import { Reader } from "./wire/buffer";
+import { Reader, TruncatedError } from "./wire/buffer";
 import { streamError } from "./webtransport";
 
 // Buffered reader that holds one reader for the lifetime of a byte stream.
@@ -74,21 +72,9 @@ export class StreamReader {
 
   // Runs a synchronous parser on the buffered bytes and consumes what it read.
   // The parser is retried with more data while it throws TruncatedError.
-  async read<T>(parse: (r: BufferReader) => T): Promise<T> {
-    return this.parse((b) => new BufferReader(b), parse);
-  }
-
-  // Like read, with a draft-23 vi64 reader.
-  async readWire<T>(parse: (r: Reader) => T): Promise<T> {
-    return this.parse((b) => new Reader(b), parse);
-  }
-
-  private async parse<R extends { offset: number }, T>(
-    reader: (buf: Uint8Array) => R,
-    parse: (r: R) => T,
-  ): Promise<T> {
+  async read<T>(parse: (r: Reader) => T): Promise<T> {
     for (;;) {
-      const r = reader(this.buf.subarray(this.start, this.end));
+      const r = new Reader(this.buf.subarray(this.start, this.end));
       try {
         const v = parse(r);
         this.start += r.offset;
@@ -100,26 +86,6 @@ export class StreamReader {
         await this.need(Math.max(e.needed, this.buffered + 1));
       }
     }
-  }
-
-  async readVarint(): Promise<varint> {
-    return this.read((r) => r.readVarint());
-  }
-
-  async readBytes(n: number): Promise<Uint8Array> {
-    await this.need(n);
-    const out = this.buf.slice(this.start, this.start + n);
-    this.start += n;
-    return out;
-  }
-
-  // Reads all remaining bytes until the end of the stream.
-  async readToEnd(max: number): Promise<Uint8Array> {
-    checkLength(this.buffered, max, "payload");
-    while (await this.fill()) {
-      checkLength(this.buffered, max, "payload");
-    }
-    return this.readBytes(this.buffered);
   }
 
   // Reads and drops everything until the end of the stream.

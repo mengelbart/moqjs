@@ -1,8 +1,13 @@
 import { MoqError } from "./errors";
 import type { Logger } from "./logger";
 import type { RequestStream } from "./request_stream";
-import type { varint } from "./varint";
+import type { varint } from "./wire/vi64";
 import type { KeyValuePair } from "./wire/key_value";
+import {
+  DEFAULT_PUBLISHER_PRIORITY,
+  ObjectStatusCode,
+  defaultPublisherPriority,
+} from "./wire/objects";
 import type { Location, TrackNamespace } from "./wire/primitives";
 import type { PublishDone, SubscribeOk } from "./wire/request";
 import { StreamErrorCode } from "./wire/request";
@@ -15,20 +20,32 @@ const READABLE_HIGH_WATER_MARK = 16;
 
 export enum ObjectStatus {
   Normal = "normal",
-  ObjectDoesNotExist = "object-does-not-exist",
-  GroupDoesNotExist = "group-does-not-exist",
+  // No objects with this Group ID and an equal or larger Object ID exist.
   EndOfGroup = "end-of-group",
-  // In draft-05 this also ends the current group.
+  // No objects at this or a larger Location exist.
   EndOfTrack = "end-of-track",
 }
 
+export function toObjectStatus(code: ObjectStatusCode): ObjectStatus {
+  switch (code) {
+    case ObjectStatusCode.Normal:
+      return ObjectStatus.Normal;
+    case ObjectStatusCode.EndOfGroup:
+      return ObjectStatus.EndOfGroup;
+    case ObjectStatusCode.EndOfTrack:
+      return ObjectStatus.EndOfTrack;
+  }
+}
+
+// Objects delivered to several subscriptions of the same track share payloads.
 export interface MoqObject {
   groupId: varint;
-  // Not present in draft-05.
+  // Absent for objects received in datagrams.
   subgroupId?: varint;
   objectId: varint;
   status: ObjectStatus;
   publisherPriority: number;
+  properties: KeyValuePair[];
   payload: Uint8Array;
 }
 
@@ -120,6 +137,8 @@ export class TrackSubscription implements Subscription {
   expires: varint = 0;
   largestObject?: Location;
   trackProperties: KeyValuePair[] = [];
+  // DEFAULT_PUBLISHER_PRIORITY from SUBSCRIBE_OK.
+  publisherPriority = DEFAULT_PUBLISHER_PRIORITY;
   private state: State = "pending";
   private ctx: SubscriptionContext;
   private controller!: ReadableStreamDefaultController<MoqObject>;
@@ -210,7 +229,9 @@ export class TrackSubscription implements Subscription {
     if (this.state !== "pending") {
       return;
     }
+    const publisherPriority = defaultPublisherPriority(m.trackProperties);
     this.state = "active";
+    this.publisherPriority = publisherPriority;
     this.trackAlias = m.trackAlias;
     this.expires = m.parameters.expires ?? 0;
     this.largestObject = m.parameters.largestObject;

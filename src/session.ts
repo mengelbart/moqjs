@@ -1,4 +1,4 @@
-import { TruncatedError } from "./buffer";
+import { TruncatedError } from "./wire/buffer";
 import { ControlStreamReader } from "./control_stream";
 import {
   MoqError,
@@ -10,18 +10,21 @@ import { noopLogger, sanitize } from "./logger";
 import type { Logger } from "./logger";
 import { RequestStream } from "./request_stream";
 import { StreamReader } from "./stream_reader";
+import { SubgroupStream } from "./subgroup_stream";
 import {
   GroupOrder,
   PUBLISH_DONE_TIMEOUT_MS,
   TrackSubscription,
+  toObjectStatus,
 } from "./subscription";
 import type {
+  MoqObject,
   SubscribeFilter,
   SubscribeOptions,
   Subscription,
   SubscriptionContext,
 } from "./subscription";
-import type { varint } from "./varint";
+import type { varint } from "./wire/vi64";
 import {
   ControlMessageType,
   MOQT_PROTOCOL,
@@ -34,6 +37,8 @@ import { SessionErrorCode, WireError } from "./wire/errors";
 import { DEFAULT_MAX_CONTROL_MESSAGE_SIZE } from "./wire/framing";
 import type { ControlMessageFrame } from "./wire/framing";
 import { isOddType } from "./wire/key_value";
+import { parseDatagram, readSubgroupHeader } from "./wire/objects";
+import type { SubgroupHeader } from "./wire/objects";
 import {
   GroupOrder as WireGroupOrder,
   LocationFilterType,
@@ -61,6 +66,12 @@ import type {
 } from "./webtransport";
 
 const DEFAULT_IMPLEMENTATION = "moqjs";
+
+// Time a data stream with an unknown Track Alias waits for SUBSCRIBE_OK.
+export const UNKNOWN_TRACK_ALIAS_TIMEOUT_MS = 1000;
+
+// Track Aliases of ended subscriptions remembered to drop late data quickly.
+const MAX_ENDED_ALIASES = 1024;
 
 export interface ConnectOptions {
   // SHA-256 hashes of the server certificate, as base64 strings or raw bytes.
@@ -246,6 +257,10 @@ export class Session {
   private subscriptions = new Set<TrackSubscription>();
   // Established subscriptions by Track Alias.
   private aliases = new Map<varint, TrackSubscription[]>();
+  // Data streams waiting for their Track Alias to be established.
+  private aliasWaiters = new Map<varint, Set<() => void>>();
+  // Aliases whose subscriptions all ended, oldest first.
+  private endedAliases = new Set<varint>();
   private subscriptionContext: SubscriptionContext;
   private closeError?: SessionClosedError;
   private resolveClosed!: (info: SessionCloseInfo) => void;
@@ -545,6 +560,7 @@ export class Session {
             `request ${sub.requestId} established with track alias ${m.trackAlias}`,
           );
           sub.onSubscribeOk(m);
+          this.wakeAliasWaiters(m.trackAlias);
           break;
         }
         case ControlMessageType.RequestError: {
@@ -611,6 +627,39 @@ export class Session {
     }
     subs.push(sub);
     this.aliases.set(alias, subs);
+    this.endedAliases.delete(alias);
+  }
+
+  private wakeAliasWaiters(alias: varint) {
+    for (const wake of [...(this.aliasWaiters.get(alias) ?? [])]) {
+      wake();
+    }
+  }
+
+  // Returns the subscriptions accepting objects for alias. Waits briefly for
+  // an alias that is not established yet (§3.1.3.1).
+  private async subscriptionsFor(alias: varint): Promise<TrackSubscription[]> {
+    if (
+      !this.closeError &&
+      !this.aliases.has(alias) &&
+      !this.endedAliases.has(alias)
+    ) {
+      await new Promise<void>((resolve) => {
+        const waiters = this.aliasWaiters.get(alias) ?? new Set();
+        this.aliasWaiters.set(alias, waiters);
+        const wake = () => {
+          clearTimeout(timer);
+          waiters.delete(wake);
+          if (waiters.size === 0 && this.aliasWaiters.get(alias) === waiters) {
+            this.aliasWaiters.delete(alias);
+          }
+          resolve();
+        };
+        const timer = setTimeout(wake, UNKNOWN_TRACK_ALIAS_TIMEOUT_MS);
+        waiters.add(wake);
+      });
+    }
+    return (this.aliases.get(alias) ?? []).filter((s) => s.accepting);
   }
 
   private removeSubscription(sub: TrackSubscription) {
@@ -621,6 +670,13 @@ export class Session {
       subs.splice(i, 1);
       if (subs.length === 0) {
         this.aliases.delete(sub.trackAlias);
+        this.endedAliases.add(sub.trackAlias);
+        if (this.endedAliases.size > MAX_ENDED_ALIASES) {
+          for (const oldest of this.endedAliases) {
+            this.endedAliases.delete(oldest);
+            break;
+          }
+        }
       }
     }
   }
@@ -663,6 +719,9 @@ export class Session {
     for (const sub of [...this.subscriptions]) {
       sub.fail(err);
     }
+    for (const alias of [...this.aliasWaiters.keys()]) {
+      this.wakeAliasWaiters(alias);
+    }
     try {
       this.conn.close({ closeCode: err.code, reason: err.reason });
     } catch {
@@ -693,7 +752,7 @@ export class Session {
     const reader = new StreamReader(stream);
     let type: varint;
     try {
-      type = await reader.readWire((r) => r.readVi64());
+      type = await reader.read((r) => r.readVi64());
     } catch (err) {
       this.logger.debug("stream ended before its type", err);
       await reader.cancel().catch(() => {});
@@ -708,12 +767,17 @@ export class Session {
       return;
     }
     if (type === StreamType.FetchHeader || isSubgroupHeaderType(type)) {
-      this.logger.debug(
-        this.serverSetup
-          ? `dropping unsupported data stream of type ${type}`
-          : `resetting data stream of type ${type} before setup`,
-      );
-      await reader.cancel().catch(() => {});
+      if (!this.serverSetup) {
+        this.logger.debug(`resetting data stream of type ${type} before setup`);
+        await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
+        return;
+      }
+      if (type === StreamType.FetchHeader) {
+        this.logger.debug("dropping unsupported fetch stream");
+        await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
+        return;
+      }
+      await this.runSubgroupStream(reader, type);
       return;
     }
     await reader.cancel().catch(() => {});
@@ -721,6 +785,74 @@ export class Session {
       SessionErrorCode.InvalidStreamHeader,
       `unknown stream type ${type}`,
     );
+  }
+
+  // Delivers the objects of a subgroup stream to its subscriptions (§11.3).
+  private async runSubgroupStream(reader: StreamReader, type: varint) {
+    let header: SubgroupHeader;
+    try {
+      header = await reader.read((r) => readSubgroupHeader(r, type));
+    } catch (err) {
+      await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
+      if (err instanceof WireError) {
+        throw err;
+      }
+      this.logger.debug("subgroup stream ended inside its header", err);
+      return;
+    }
+    const subs = await this.subscriptionsFor(header.trackAlias);
+    if (subs.length === 0) {
+      this.logger.debug(
+        `dropping subgroup stream for unknown track alias ${header.trackAlias}`,
+      );
+      await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
+      return;
+    }
+    for (const sub of subs) {
+      sub.streamStarted();
+    }
+    const stream = new SubgroupStream(reader, header);
+    try {
+      for (;;) {
+        const o = await stream.next();
+        if (!o) {
+          return;
+        }
+        let delivered = false;
+        for (const sub of subs) {
+          const obj: MoqObject = {
+            groupId: header.groupId,
+            subgroupId: o.subgroupId,
+            objectId: o.objectId,
+            status: toObjectStatus(o.status),
+            publisherPriority:
+              header.publisherPriority ?? sub.publisherPriority,
+            properties: o.properties,
+            payload: o.payload,
+          };
+          if (await sub.push(obj)) {
+            delivered = true;
+          }
+        }
+        if (!delivered) {
+          await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
+          return;
+        }
+      }
+    } catch (err) {
+      if (err instanceof WireError) {
+        await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
+        throw err;
+      }
+      this.logger.debug(
+        `subgroup stream of group ${header.groupId} on track alias ${header.trackAlias} was reset`,
+        err,
+      );
+    } finally {
+      for (const sub of subs) {
+        sub.streamFinished();
+      }
+    }
   }
 
   private async runControlStream(cs: ControlStreamReader) {
@@ -849,11 +981,45 @@ export class Session {
   private async readDatagrams() {
     const reader = this.conn.datagrams.readable.getReader();
     for (;;) {
-      const { done } = await reader.read();
+      const { done, value } = await reader.read();
       if (done) {
         return;
       }
-      this.logger.debug("dropping unsupported datagram");
+      try {
+        this.handleDatagram(value);
+      } catch (err) {
+        this.afterTransportEvents(() => this.fail(err));
+        return;
+      }
+    }
+  }
+
+  // Delivers an OBJECT_DATAGRAM to its subscriptions (§11.2).
+  private handleDatagram(bytes: Uint8Array) {
+    if (!this.serverSetup) {
+      this.logger.debug("dropping datagram before setup");
+      return;
+    }
+    const d = parseDatagram(bytes);
+    if (!d) {
+      return;
+    }
+    const subs = this.aliases.get(d.trackAlias);
+    if (!subs) {
+      this.logger.debug(
+        `dropping datagram for unknown track alias ${d.trackAlias}`,
+      );
+      return;
+    }
+    for (const sub of subs) {
+      sub.pushDatagram({
+        groupId: d.groupId,
+        objectId: d.objectId,
+        status: toObjectStatus(d.status),
+        publisherPriority: d.publisherPriority ?? sub.publisherPriority,
+        properties: d.properties,
+        payload: d.payload,
+      });
     }
   }
 }

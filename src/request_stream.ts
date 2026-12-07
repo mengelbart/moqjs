@@ -38,9 +38,7 @@ export class RequestStream {
     if (await this.reader.atEof()) {
       return null;
     }
-    return this.reader.readWire((r) =>
-      readControlMessageFrame(r, this.maxSize),
-    );
+    return this.reader.read((r) => readControlMessageFrame(r, this.maxSize));
   }
 
   // Sends FIN.

@@ -6,9 +6,13 @@ import {
   SubscribeError,
 } from "./errors";
 import type { Logger } from "./logger";
-import { Session } from "./session";
+import { Session, UNKNOWN_TRACK_ALIAS_TIMEOUT_MS } from "./session";
 import { StreamReader } from "./stream_reader";
-import { GroupOrder, PUBLISH_DONE_TIMEOUT_MS } from "./subscription";
+import {
+  GroupOrder,
+  ObjectStatus,
+  PUBLISH_DONE_TIMEOUT_MS,
+} from "./subscription";
 import type { SubscribeOptions, Subscription } from "./subscription";
 import type {
   BidirectionalStream,
@@ -35,6 +39,16 @@ import {
 import type { ControlMessageFrame } from "./wire/framing";
 import { readKeyValuePairs, writeKeyValuePairs } from "./wire/key_value";
 import type { KeyValuePair } from "./wire/key_value";
+import {
+  ObjectStatusCode,
+  PADDING_DATAGRAM_TYPE,
+  SubgroupIdMode,
+  TrackPropertyType,
+  encodeObjectDatagram,
+  writeSubgroupHeader,
+  writeSubgroupObject,
+} from "./wire/objects";
+import type { SubgroupHeader } from "./wire/objects";
 import { LocationFilterType } from "./wire/parameters";
 import type { MessageParameters } from "./wire/parameters";
 import {
@@ -223,6 +237,7 @@ interface OpenedStream {
   cancelled: Promise<unknown>;
   push(b: Uint8Array): void;
   close(): void;
+  reset(): void;
 }
 
 // Server side of a request stream.
@@ -239,7 +254,7 @@ class ServerRequest {
     if (await this.reader.atEof()) {
       return null;
     }
-    return this.reader.readWire((r) => readControlMessageFrame(r, 1 << 20));
+    return this.reader.read((r) => readControlMessageFrame(r, 1 << 20));
   }
 
   async expect(type: number): Promise<Uint8Array> {
@@ -276,9 +291,9 @@ class FakeServer {
 
   // Reads the client's control stream type and SETUP options.
   async readClientSetup(): Promise<KeyValuePair[]> {
-    const type = await this.clientControl.readWire((r) => r.readVi64());
+    const type = await this.clientControl.read((r) => r.readVi64());
     expect(type).toBe(StreamType.Setup);
-    const body = await this.clientControl.readWire((r) =>
+    const body = await this.clientControl.read((r) =>
       readControlMessageBody(r, DEFAULT_MAX_CONTROL_MESSAGE_SIZE),
     );
     return parseBody(body, readKeyValuePairs);
@@ -329,6 +344,7 @@ class FakeServer {
       cancelled: pipe.cancelled,
       push: (b) => pipe.push(b),
       close: () => pipe.close(),
+      reset: () => pipe.error(new Error("stream reset")),
     };
   }
 }
@@ -676,13 +692,11 @@ describe("Session control stream", () => {
     });
   });
 
-  it("cancels data streams it does not support yet", async () => {
+  it("cancels fetch streams", async () => {
     const { session, server } = await connect();
-    for (const type of [0x10, 0x7f, StreamType.FetchHeader]) {
-      const s = server.openStream();
-      s.push(vi64(type));
-      await s.cancelled;
-    }
+    const s = server.openStream();
+    s.push(vi64(StreamType.FetchHeader));
+    await s.cancelled;
     session.close();
     await expect(session.closed).resolves.toEqual({ code: 0, reason: "" });
   });
@@ -1238,5 +1252,345 @@ describe("Session termination", () => {
     const { session, server } = await connect();
     server.transport.close({ closeCode: 5, reason: "done" });
     await expect(session.closed).resolves.toEqual({ code: 5, reason: "done" });
+  });
+});
+
+function subgroupHeader(h: Partial<SubgroupHeader> = {}): Uint8Array {
+  return encodeWire((w) =>
+    writeSubgroupHeader(w, {
+      trackAlias: 7,
+      groupId: 5,
+      subgroupIdMode: SubgroupIdMode.Zero,
+      hasProperties: false,
+      endOfGroup: false,
+      firstObject: false,
+      ...h,
+    }),
+  );
+}
+
+// Encodes subgroup objects with consecutive Object IDs from first.
+function subgroupObjects(
+  first: number,
+  payloads: Uint8Array[],
+  hasProperties = false,
+): Uint8Array {
+  return encodeWire((w) => {
+    let prev: number | undefined;
+    payloads.forEach((payload, i) => {
+      const objectId = first + i;
+      writeSubgroupObject(
+        w,
+        {
+          objectId,
+          properties: [],
+          status: ObjectStatusCode.Normal,
+          payload,
+        },
+        hasProperties,
+        prev,
+      );
+      prev = objectId;
+    });
+  });
+}
+
+function encodeWire(f: (w: Writer) => void): Uint8Array {
+  const w = new Writer();
+  f(w);
+  return w.finish().slice();
+}
+
+describe("Session data plane", () => {
+  it("delivers subgroup objects with resolved fields", async () => {
+    const { session, server } = await connect();
+    const { sub } = await subscribe(
+      session,
+      server,
+      {},
+      {
+        trackProperties: [
+          { type: TrackPropertyType.DefaultPublisherPriority, value: 9 },
+        ],
+      },
+    );
+    const s = server.openStream();
+    s.push(
+      subgroupHeader({
+        subgroupIdMode: SubgroupIdMode.FirstObjectId,
+        hasProperties: true,
+      }),
+    );
+    s.push(
+      encodeWire((w) => {
+        writeSubgroupObject(
+          w,
+          {
+            objectId: 3,
+            properties: [{ type: 2, value: 1 }],
+            status: ObjectStatusCode.Normal,
+            payload: bytes("a"),
+          },
+          true,
+        );
+        writeSubgroupObject(
+          w,
+          {
+            objectId: 4,
+            properties: [],
+            status: ObjectStatusCode.EndOfGroup,
+            payload: new Uint8Array(),
+          },
+          true,
+          3,
+        );
+      }),
+    );
+    s.close();
+    const reader = sub.readable.getReader();
+    expect((await reader.read()).value).toEqual({
+      groupId: 5,
+      subgroupId: 3,
+      objectId: 3,
+      status: ObjectStatus.Normal,
+      publisherPriority: 9,
+      properties: [{ type: 2, value: 1 }],
+      payload: bytes("a"),
+    });
+    expect((await reader.read()).value).toMatchObject({
+      subgroupId: 3,
+      objectId: 4,
+      status: ObjectStatus.EndOfGroup,
+      payload: new Uint8Array(),
+    });
+  });
+
+  it("uses the publisher priority and subgroup ID from the header", async () => {
+    const { session, server } = await connect();
+    const { sub } = await subscribe(session, server);
+    const s = server.openStream();
+    s.push(
+      subgroupHeader({
+        subgroupIdMode: SubgroupIdMode.Present,
+        subgroupId: 2,
+        publisherPriority: 1,
+      }),
+    );
+    s.push(subgroupObjects(0, [bytes("x")]));
+    const { value } = await sub.readable.getReader().read();
+    expect(value).toMatchObject({
+      subgroupId: 2,
+      publisherPriority: 1,
+      properties: [],
+    });
+  });
+
+  it("defaults the publisher priority to 128", async () => {
+    const { session, server } = await connect();
+    const { sub } = await subscribe(session, server);
+    const s = server.openStream();
+    s.push(subgroupHeader());
+    s.push(subgroupObjects(0, [bytes("x")]));
+    const { value } = await sub.readable.getReader().read();
+    expect(value).toMatchObject({ subgroupId: 0, publisherPriority: 128 });
+  });
+
+  it("closes with MALFORMED_KEY_VALUE on a default priority above 255", async () => {
+    const { session, server } = await connect();
+    const pending = session.subscribe(["ns"], "track");
+    const { request } = await server.acceptSubscribe();
+    request.send(
+      subscribeOk({
+        trackProperties: [
+          { type: TrackPropertyType.DefaultPublisherPriority, value: 256 },
+        ],
+      }),
+    );
+    await expect(pending).rejects.toBeInstanceOf(SessionClosedError);
+    await expectClosedWith(session, SessionErrorCode.MalformedKeyValue);
+  });
+
+  it("holds a stream with an unknown alias until SUBSCRIBE_OK", async () => {
+    const { session, server } = await connect();
+    const pending = session.subscribe(["ns"], "track");
+    const { request } = await server.acceptSubscribe();
+    const s = server.openStream();
+    s.push(subgroupHeader());
+    s.push(subgroupObjects(0, [bytes("early")]));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    request.send(subscribeOk());
+    const sub = await pending;
+    const { value } = await sub.readable.getReader().read();
+    expect(value?.payload).toEqual(bytes("early"));
+  });
+
+  it("cancels a stream whose alias stays unknown", async () => {
+    const { server } = await connect();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const s = server.openStream();
+    s.push(subgroupHeader({ trackAlias: 99 }));
+    let cancelled = false;
+    void s.cancelled.then(() => (cancelled = true));
+    await vi.advanceTimersByTimeAsync(UNKNOWN_TRACK_ALIAS_TIMEOUT_MS - 1);
+    expect(cancelled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(streamErrorCode(await s.cancelled)).toBe(StreamErrorCode.Cancelled);
+  });
+
+  it("cancels late streams of an ended subscription without waiting", async () => {
+    const { session, server } = await connect();
+    const { sub } = await subscribe(session, server);
+    await sub.unsubscribe();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const s = server.openStream();
+    s.push(subgroupHeader());
+    await s.cancelled;
+  });
+
+  it("cancels an open stream after unsubscribe", async () => {
+    const { session, server } = await connect();
+    const { sub } = await subscribe(session, server);
+    const s = server.openStream();
+    s.push(subgroupHeader());
+    s.push(subgroupObjects(0, [bytes("a")]));
+    const reader = sub.readable.getReader();
+    await reader.read();
+    reader.releaseLock();
+    await sub.unsubscribe();
+    s.push(subgroupObjects(1, [bytes("b")]));
+    await s.cancelled;
+  });
+
+  it("delivers to every subscription sharing the alias", async () => {
+    const { session, server } = await connect();
+    const a = await subscribe(session, server);
+    const b = await subscribe(session, server);
+    const s = server.openStream();
+    s.push(subgroupHeader());
+    s.push(subgroupObjects(0, [bytes("x")]));
+    for (const { sub } of [a, b]) {
+      const { value } = await sub.readable.getReader().read();
+      expect(value?.payload).toEqual(bytes("x"));
+    }
+  });
+
+  it("closes with TRUNCATED_OBJECT on FIN inside an object", async () => {
+    const { session, server } = await connect();
+    await subscribe(session, server);
+    const s = server.openStream();
+    s.push(subgroupHeader());
+    s.push(subgroupObjects(0, [bytes("abc")]).subarray(0, 3));
+    s.close();
+    await expectClosedWith(session, SessionErrorCode.TruncatedObject);
+  });
+
+  it("closes with INVALID_STREAM_HEADER on a reserved subgroup ID mode", async () => {
+    const { session, server } = await connect();
+    const s = server.openStream();
+    s.push(new Uint8Array([0x16, 0x07, 0x05]));
+    await expectClosedWith(session, SessionErrorCode.InvalidStreamHeader);
+  });
+
+  it("ignores a stream that ends inside its header", async () => {
+    const { session, server } = await connect();
+    const s = server.openStream();
+    s.push(new Uint8Array([0x10, 0x07]));
+    s.close();
+    server.sendControl(encodeGoAway({ newSessionUri: "", timeout: 0 }));
+    await expect(session.closed).resolves.toEqual({
+      code: 0,
+      reason: "going away",
+    });
+  });
+
+  it("ends after PUBLISH_DONE once the counted streams finished or reset", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    const reader = sub.readable.getReader();
+    const s1 = server.openStream();
+    s1.push(subgroupHeader({ groupId: 1 }));
+    s1.push(subgroupObjects(0, [bytes("a")]));
+    const s2 = server.openStream();
+    s2.push(subgroupHeader({ groupId: 2 }));
+    s2.push(subgroupObjects(0, [bytes("b")]));
+    await reader.read();
+    await reader.read();
+    request.send(
+      encodePublishDone({ statusCode: 2, streamCount: 2, reason: "" }),
+    );
+    let ended = false;
+    void sub.done.then(() => (ended = true));
+    s1.close();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(ended).toBe(false);
+    s2.reset();
+    await expect(sub.done).resolves.toMatchObject({ streamCount: 2 });
+    expect((await reader.read()).done).toBe(true);
+  });
+
+  it("delivers datagrams", async () => {
+    const { session, server } = await connect();
+    const { sub } = await subscribe(session, server);
+    server.transport.dgrams.push(
+      encodeObjectDatagram({
+        trackAlias: 7,
+        groupId: 3,
+        objectId: 4,
+        properties: [],
+        status: ObjectStatusCode.Normal,
+        payload: bytes("d"),
+        endOfGroup: false,
+      }),
+    );
+    const { value } = await sub.readable.getReader().read();
+    expect(value).toEqual({
+      groupId: 3,
+      objectId: 4,
+      status: ObjectStatus.Normal,
+      publisherPriority: 128,
+      properties: [],
+      payload: bytes("d"),
+    });
+  });
+
+  it("drops padding and datagrams for unknown aliases", async () => {
+    const { session, server } = await connect();
+    const { sub } = await subscribe(session, server);
+    server.transport.dgrams.push(
+      encodeWire((w) => w.writeVi64(PADDING_DATAGRAM_TYPE)),
+    );
+    server.transport.dgrams.push(
+      encodeObjectDatagram({
+        trackAlias: 8,
+        groupId: 0,
+        objectId: 0,
+        properties: [],
+        status: ObjectStatusCode.Normal,
+        payload: bytes("other"),
+        endOfGroup: false,
+      }),
+    );
+    server.transport.dgrams.push(
+      encodeObjectDatagram({
+        trackAlias: 7,
+        groupId: 0,
+        objectId: 1,
+        properties: [],
+        status: ObjectStatusCode.EndOfTrack,
+        payload: new Uint8Array(),
+        endOfGroup: false,
+      }),
+    );
+    const { value } = await sub.readable.getReader().read();
+    expect(value).toMatchObject({
+      objectId: 1,
+      status: ObjectStatus.EndOfTrack,
+    });
+  });
+
+  it("closes with INVALID_STREAM_HEADER on an unknown datagram type", async () => {
+    const { session, server } = await connect();
+    server.transport.dgrams.push(new Uint8Array([0x10, 0x07, 0x00]));
+    await expectClosedWith(session, SessionErrorCode.InvalidStreamHeader);
   });
 });

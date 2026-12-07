@@ -3,10 +3,9 @@
 TypeScript client for Media over QUIC Transport (MoQT) over WebTransport.
 
 - Targets [draft-ietf-moq-transport-23](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-23).
-  The migration from draft-05 is in progress: session setup, the control
-  streams, GOAWAY and SUBSCRIBE on request streams follow draft-23. Object
-  delivery is not implemented yet, so a subscription's readable receives no
-  objects and incoming data streams are dropped.
+  Session setup, the control streams, GOAWAY, SUBSCRIBE on request streams,
+  subgroup streams and object datagrams follow draft-23. FETCH is not
+  supported, fetch streams are cancelled.
 - Subscriber only: the library subscribes to tracks and receives objects. It
   does not announce or publish tracks.
 - Requests the server initiates (for example `PUBLISH`) are rejected with
@@ -113,8 +112,12 @@ await session.closed;
 - `Subscription` exposes `trackAlias`, `expires`, `largestObject` and
   `trackProperties` from `SUBSCRIBE_OK`.
 - `Subscription.readable` is a `ReadableStream<MoqObject>`. Each object has
-  `groupId`, `objectId`, `status`, `publisherPriority` and `payload`.
-  Cancelling the readable unsubscribes.
+  `groupId`, `subgroupId` (absent for datagrams), `objectId`, `status`
+  (`normal`, `end-of-group` or `end-of-track`), `publisherPriority`,
+  `properties` and `payload`. Cancelling the readable unsubscribes.
+- Data streams whose Track Alias is not known yet wait up to 1 second for
+  `SUBSCRIBE_OK`, datagrams with an unknown alias are dropped. Datagrams are
+  also dropped while the readable is full.
 - `Subscription.unsubscribe()` cancels the request stream (`RESET_STREAM` and
   `STOP_SENDING`), closes the readable and resolves once the subscription has
   ended.

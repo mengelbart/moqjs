@@ -1,6 +1,5 @@
-import type { varint } from "../varint";
-
-export type { varint } from "../varint";
+// Decoded integers are numbers when <= Number.MAX_SAFE_INTEGER, else bigints.
+export type varint = number | bigint;
 
 export const MAX_VI64 = 2n ** 64n - 1n;
 
