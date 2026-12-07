@@ -9,10 +9,12 @@ import {
 } from "./messages";
 import { Subscription } from "./subscription";
 import type { Message, ObjectMsg } from "./messages";
-import type { varint } from "./varint";
 
 // so that tsup doesn't complain when producing the ts declaration file
 type WebTransportReceiveStream = any;
+
+// Time to wait for SUBSCRIBE_DONE after UNSUBSCRIBE before closing locally
+const UNSUBSCRIBE_TIMEOUT_MS = 5000;
 
 function base64ToArrayBuffer(base64: string) {
   const binaryString = atob(base64);
@@ -26,18 +28,36 @@ function base64ToArrayBuffer(base64: string) {
 export class Session {
   conn: WebTransport;
   controlStream: ControlStream;
-  subscriptions: Map<varint, Subscription>;
+  subscriptions: Map<number, Subscription>;
   nextSubscribeId: number = 0;
+  // Resolves when the session ends cleanly, rejects on a fatal error
+  closed: Promise<void>;
+  onerror?: (err: unknown) => void;
+  // Called on GOAWAY, the session is closed instead if unset
+  ongoaway?: (newSessionURI: string) => void;
+  private resolveClosed!: () => void;
+  private rejectClosed!: (err: unknown) => void;
+  private isClosed = false;
 
   constructor(conn: WebTransport, cs: ControlStream) {
-    this.subscriptions = new Map<varint, Subscription>();
+    this.subscriptions = new Map<number, Subscription>();
+    this.closed = new Promise((resolve, reject) => {
+      this.resolveClosed = resolve;
+      this.rejectClosed = reject;
+    });
+    this.closed.catch(() => {});
 
     this.conn = conn;
     this.controlStream = cs;
     cs.onmessage = this.handle.bind(this);
 
-    this.controlStream.runReadLoop();
-    this.readIncomingUnidirectionalStreams(this.conn);
+    this.controlStream
+      .runReadLoop()
+      .then(() => this.close())
+      .catch((err) => this.fail(err));
+    this.readIncomingUnidirectionalStreams(this.conn).catch((err) =>
+      this.fail(err),
+    );
   }
 
   static async connect(url: string, serverCertificateHash?: string) {
@@ -75,6 +95,34 @@ export class Session {
     return new Session(conn, controlStream);
   }
 
+  close() {
+    if (this.isClosed) {
+      return;
+    }
+    this.shutdown();
+    this.resolveClosed();
+  }
+
+  private fail(err: unknown) {
+    if (this.isClosed) {
+      return;
+    }
+    this.onerror?.(err);
+    this.shutdown();
+    this.rejectClosed(err);
+  }
+
+  private shutdown() {
+    this.isClosed = true;
+    for (const s of this.subscriptions.values()) {
+      s.close();
+    }
+    this.subscriptions.clear();
+    try {
+      this.conn.close();
+    } catch {}
+  }
+
   async readIncomingUnidirectionalStreams(conn: WebTransport) {
     console.log("reading incoming streams");
     const uds = conn.incomingUnidirectionalStreams;
@@ -84,45 +132,77 @@ export class Session {
       if (done) {
         break;
       }
-      this.readIncomingUniStream(value);
+      this.readIncomingUniStream(value).catch((err) => {
+        console.debug("object stream ended with error", err);
+      });
     }
   }
 
   // @ts-ignore
   async readIncomingUniStream(stream: WebTransportReceiveStream) {
-    console.log("got stream");
     const messageStream = new ReadableStream<ObjectMsg>(
       new ObjectStreamDecoder(stream),
     );
     const reader = messageStream.getReader();
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) {
-        console.log("stream closed");
-        break;
+    const cancel = async () => {
+      await reader.cancel().catch(() => {});
+      await stream.cancel().catch(() => {});
+    };
+    let sub: Subscription | undefined;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (!sub) {
+          sub = this.subscriptions.get(Number(value.subscribeId));
+          if (!sub) {
+            console.debug(
+              `dropping stream for unknown subscribeId: ${value.subscribeId}`,
+            );
+            await cancel();
+            return;
+          }
+          sub.streamStarted();
+        }
+        if (sub.unsubscribed || sub.closed) {
+          await cancel();
+          return;
+        }
+        await sub.write(value);
       }
-      // console.log("got object", value);
-      if (!this.subscriptions.has(value.subscribeId)) {
-        throw new Error(
-          `got object for unknown subscribeId: ${value.subscribeId}`,
-        );
-      }
-      // console.log(
-      //   "writing to subscription",
-      //   this.subscriptions.get(value.subscribeId)
-      // );
-      const writer = this.subscriptions
-        .get(value.subscribeId)!
-        .subscription.writable.getWriter();
-      await writer.write(value);
-      writer.releaseLock();
+    } finally {
+      sub?.streamFinished();
     }
   }
 
   async handle(m: Message) {
     switch (m.type) {
       case MessageType.SubscribeOk:
-        this.subscriptions.get(m.subscribeId)?.subscribeOk();
+        this.subscriptions.get(Number(m.subscribeId))?.subscribeOk();
+        break;
+      case MessageType.SubscribeError: {
+        const id = Number(m.subscribeId);
+        this.subscriptions
+          .get(id)
+          ?.subscribeError(`subscribe error ${m.errorCode}: ${m.reasonPhrase}`);
+        this.subscriptions.delete(id);
+        break;
+      }
+      case MessageType.SubscribeDone: {
+        const id = Number(m.subscribeId);
+        this.subscriptions.get(id)?.close();
+        this.subscriptions.delete(id);
+        break;
+      }
+      case MessageType.GoAway:
+        if (this.ongoaway) {
+          this.ongoaway(m.newSessionURI);
+        } else {
+          this.close();
+        }
+        break;
     }
   }
 
@@ -154,7 +234,17 @@ export class Session {
   }
 
   async unsubscribe(subscribeId: number) {
-    this.controlStream.send(
+    const s = this.subscriptions.get(subscribeId);
+    if (s) {
+      s.unsubscribed = true;
+      setTimeout(() => {
+        if (this.subscriptions.get(subscribeId) === s) {
+          this.subscriptions.delete(subscribeId);
+        }
+        s.close();
+      }, UNSUBSCRIBE_TIMEOUT_MS);
+    }
+    await this.controlStream.send(
       new UnsubscribeEncoder({
         type: MessageType.Unsubscribe,
         subscribeId: subscribeId,
