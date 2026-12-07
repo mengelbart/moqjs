@@ -1,77 +1,73 @@
-import {
-  CURRENT_SUPPORTED_DRAFT,
-  ClientSetupEncoder,
-  MessageType,
-  ParameterEncoder,
-} from "./messages";
-import type { Message, MessageEncoder } from "./messages";
+import { BufferWriter } from "./buffer";
+import { decodeControlMessage, encodeControlMessage } from "./control_messages";
+import type { ControlMessage } from "./control_messages";
+import { CURRENT_SUPPORTED_DRAFT, MessageType } from "./message_type";
+import { StreamReader } from "./stream_reader";
 
 export class ControlStream {
-  reader: ReadableStream<Message>;
-  writer: WritableStreamDefaultWriter<MessageEncoder>;
-  onmessage?: (m: Message) => void;
+  private reader: StreamReader;
+  private writer: WritableStreamDefaultWriter<Uint8Array>;
+  onmessage?: (m: ControlMessage) => void;
   // Called once when the read loop ends because of an error.
   onerror?: (e: unknown) => void;
   // Called once when the read loop ends because the peer closed the stream.
   onclose?: () => void;
 
-  constructor(r: ReadableStream<Message>, w: WritableStream<MessageEncoder>) {
-    this.reader = r;
+  constructor(r: ReadableStream<Uint8Array>, w: WritableStream<Uint8Array>) {
+    this.reader = new StreamReader(r);
     this.writer = w.getWriter();
   }
 
   async handshake() {
-    await this.send(
-      new ClientSetupEncoder({
-        type: MessageType.ClientSetup,
-        versions: [CURRENT_SUPPORTED_DRAFT],
-        parameters: [
-          new ParameterEncoder({ type: 0, value: new Uint8Array([0x2]) }),
-        ],
-      }),
-    );
+    await this.send({
+      type: MessageType.ClientSetup,
+      versions: [CURRENT_SUPPORTED_DRAFT],
+      parameters: [{ type: 0, value: new Uint8Array([0x2]) }],
+    });
 
-    const reader = this.reader.getReader();
-    try {
-      const { value, done } = await reader.read();
-      if (done) {
-        throw new Error("control stream closed");
-      }
-      if (value.type != MessageType.ServerSetup) {
-        throw new Error("invalid first message on control stream");
-      }
-      if (BigInt(value.selectedVersion) !== BigInt(CURRENT_SUPPORTED_DRAFT)) {
-        throw new Error(
-          `server selected unsupported version 0x${value.selectedVersion.toString(16)}, expected 0x${CURRENT_SUPPORTED_DRAFT.toString(16)}`,
-        );
-      }
-    } finally {
-      reader.releaseLock();
+    const m = await this.read();
+    if (!m) {
+      throw new Error("control stream closed");
     }
+    if (m.type != MessageType.ServerSetup) {
+      throw new Error("invalid first message on control stream");
+    }
+    if (BigInt(m.selectedVersion) !== BigInt(CURRENT_SUPPORTED_DRAFT)) {
+      throw new Error(
+        `server selected unsupported version 0x${m.selectedVersion.toString(16)}, expected 0x${CURRENT_SUPPORTED_DRAFT.toString(16)}`,
+      );
+    }
+  }
+
+  // Returns null when the peer closes the stream at a message boundary.
+  async read(): Promise<ControlMessage | null> {
+    if (await this.reader.atEof()) {
+      return null;
+    }
+    return this.reader.read(decodeControlMessage);
   }
 
   // Resolves when the peer closes the stream and rejects on read or handler
   // errors. onclose or onerror is called before the promise settles.
   async runReadLoop(): Promise<void> {
-    const reader = this.reader.getReader();
     try {
       for (;;) {
-        const { value, done } = await reader.read();
-        if (done) {
+        const m = await this.read();
+        if (!m) {
           break;
         }
-        this.onmessage?.(value);
+        this.onmessage?.(m);
       }
     } catch (e) {
-      reader.releaseLock();
       this.onerror?.(e);
       throw e;
     }
-    reader.releaseLock();
     this.onclose?.();
   }
 
-  async send(m: MessageEncoder) {
-    await this.writer.write(m);
+  async send(m: ControlMessage) {
+    const w = new BufferWriter();
+    encodeControlMessage(w, m);
+    await this.writer.write(w.finish());
   }
 }

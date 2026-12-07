@@ -1,4 +1,4 @@
-import type { Message, ObjectMsg } from "./messages";
+import type { ObjectMsg } from "./data_messages";
 import type { varint } from "./varint";
 
 export class Subscription {
@@ -6,8 +6,8 @@ export class Subscription {
   promise: Promise<ReadableStream>;
   resolve!: (value: ReadableStream | PromiseLike<ReadableStream>) => void;
   reject!: (reason?: unknown) => void;
-  subscription: TransformStream<Message, Uint8Array>;
-  writer: WritableStreamDefaultWriter<Message>;
+  subscription: TransformStream<ObjectMsg, Uint8Array>;
+  writer: WritableStreamDefaultWriter<ObjectMsg>;
   // Set by unsubscribe(), objects received afterwards are discarded
   unsubscribed = false;
   closed = false;

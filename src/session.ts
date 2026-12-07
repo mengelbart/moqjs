@@ -1,14 +1,10 @@
 import { ControlStream } from "./control_stream";
-import { ControlStreamDecoder, ObjectStreamDecoder } from "./decoder";
-import { Encoder } from "./encoder";
-import {
-  FilterType,
-  MessageType,
-  SubscribeEncoder,
-  UnsubscribeEncoder,
-} from "./messages";
+import { FilterType } from "./control_messages";
+import type { ControlMessage } from "./control_messages";
+import { MessageType } from "./message_type";
+import { ObjectStreamDecoder } from "./object_stream";
+import { StreamReader } from "./stream_reader";
 import { Subscription } from "./subscription";
-import type { Message, ObjectMsg } from "./messages";
 
 // Time to wait for SUBSCRIBE_DONE after UNSUBSCRIBE before closing locally
 const UNSUBSCRIBE_TIMEOUT_MS = 5000;
@@ -84,13 +80,10 @@ export class Session {
     console.log("WebTransport connection ready");
 
     const cs = await conn.createBidirectionalStream();
-    const decoderStream = new ReadableStream<Message>(
-      new ControlStreamDecoder(cs.readable as ReadableStream<Uint8Array>),
+    const controlStream = new ControlStream(
+      cs.readable as ReadableStream<Uint8Array>,
+      cs.writable as WritableStream<Uint8Array>,
     );
-    const encoderStream = new WritableStream(
-      new Encoder(cs.writable as WritableStream<Uint8Array>),
-    );
-    const controlStream = new ControlStream(decoderStream, encoderStream);
     await controlStream.handshake();
     console.log("handshake done");
     return new Session(conn, controlStream);
@@ -144,19 +137,16 @@ export class Session {
   }
 
   async readIncomingUniStream(stream: ReadableStream<Uint8Array>) {
-    const messageStream = new ReadableStream<ObjectMsg>(
-      new ObjectStreamDecoder(stream),
-    );
-    const reader = messageStream.getReader();
+    const reader = new StreamReader(stream);
+    const decoder = new ObjectStreamDecoder(reader);
     const cancel = async () => {
       await reader.cancel().catch(() => {});
-      await stream.cancel().catch(() => {});
     };
     let sub: Subscription | undefined;
     try {
       for (;;) {
-        const { value, done } = await reader.read();
-        if (done) {
+        const value = await decoder.next();
+        if (!value) {
           break;
         }
         if (!sub) {
@@ -181,7 +171,7 @@ export class Session {
     }
   }
 
-  handle(m: Message) {
+  handle(m: ControlMessage) {
     switch (m.type) {
       case MessageType.SubscribeOk:
         this.subscriptions.get(Number(m.subscribeId))?.subscribeOk();
@@ -217,19 +207,17 @@ export class Session {
     const subId = this.nextSubscribeId++;
     const s = new Subscription(subId);
     this.subscriptions.set(subId, s);
-    await this.controlStream.send(
-      new SubscribeEncoder({
-        type: MessageType.Subscribe,
-        subscribeId: subId,
-        trackAlias: subId,
-        trackNamespace: namespace,
-        trackName: track,
-        subscriberPriority: 0,
-        groupOrder: 1,
-        filterType: FilterType.LatestGroup,
-        subscribeParameters: [],
-      }),
-    );
+    await this.controlStream.send({
+      type: MessageType.Subscribe,
+      subscribeId: subId,
+      trackAlias: subId,
+      trackNamespace: namespace,
+      trackName: track,
+      subscriberPriority: 0,
+      groupOrder: 1,
+      filterType: FilterType.LatestGroup,
+      subscribeParameters: [],
+    });
     const readableStream = await s.getReadableStream();
     return {
       subscribeId: subId,
@@ -248,11 +236,9 @@ export class Session {
         s.close();
       }, UNSUBSCRIBE_TIMEOUT_MS);
     }
-    await this.controlStream.send(
-      new UnsubscribeEncoder({
-        type: MessageType.Unsubscribe,
-        subscribeId: subscribeId,
-      }),
-    );
+    await this.controlStream.send({
+      type: MessageType.Unsubscribe,
+      subscribeId: subscribeId,
+    });
   }
 }
