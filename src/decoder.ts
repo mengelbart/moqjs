@@ -23,6 +23,17 @@ import type {
 
 type varint = number | bigint;
 
+export const MAX_STRING_LENGTH = 4096;
+export const MAX_OBJECT_PAYLOAD_LENGTH = 16 * 1024 * 1024;
+export const MAX_PARAMETER_VALUE_LENGTH = 65535;
+
+function toLength(length: varint, max: number, what: string): number {
+  if (length > max) {
+    throw new Error(`${what} length ${length} exceeds limit of ${max} bytes`);
+  }
+  return Number(length);
+}
+
 enum EncoderState {
   Init,
   TrackStream,
@@ -43,22 +54,46 @@ class Decoder {
     offset: number,
     length: number
   ): Promise<Uint8Array> {
-    const reader = this.reader.getReader({ mode: "byob" });
-    while (offset < length) {
-      const buf = new Uint8Array(
-        buffer.buffer,
-        buffer.byteOffset + offset,
-        length - offset
-      );
-      const { value, done } = await reader.read(buf);
-      if (done) {
-        throw new Error("stream closed");
-      }
-      buffer = new Uint8Array(value.buffer, value.byteOffset - offset);
-      offset += value.byteLength;
+    const data = await this.readOrEOF(buffer, offset, length);
+    if (!data) {
+      throw new Error("stream closed");
     }
-    reader.releaseLock();
-    return buffer;
+    return data;
+  }
+
+  // Returns null if the stream ends before any byte is read.
+  async readOrEOF(
+    buffer: Uint8Array,
+    offset: number,
+    length: number
+  ): Promise<Uint8Array | null> {
+    const start = offset;
+    const reader = this.reader.getReader({ mode: "byob" });
+    try {
+      while (offset < length) {
+        const buf = new Uint8Array(
+          buffer.buffer,
+          buffer.byteOffset + offset,
+          length - offset
+        );
+        const { value, done } = await reader.read(buf);
+        if (done) {
+          if (offset === start) {
+            return null;
+          }
+          throw new Error("stream closed");
+        }
+        buffer = new Uint8Array(
+          value.buffer,
+          value.byteOffset - offset,
+          length
+        );
+        offset += value.byteLength;
+      }
+      return buffer;
+    } finally {
+      reader.releaseLock();
+    }
   }
 
   async readN(n: number): Promise<Uint8Array> {
@@ -67,28 +102,46 @@ class Decoder {
     return data;
   }
 
-  async readAll(): Promise<Uint8Array> {
+  async readAll(max: number): Promise<Uint8Array> {
     const reader = this.reader.getReader();
     let buffer = new Uint8Array();
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) {
-        break;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        toLength(buffer.byteLength + value.byteLength, max, "payload");
+        const next = new Uint8Array(buffer.byteLength + value.byteLength);
+        next.set(buffer);
+        next.set(value, buffer.byteLength);
+        buffer = next;
       }
-      const next = new Uint8Array(buffer.byteLength + value.byteLength);
-      next.set(buffer);
-      next.set(value, buffer.byteLength);
-      buffer = next;
+    } finally {
+      reader.releaseLock();
     }
-    reader.releaseLock();
     return buffer;
   }
 
   async readVarint(): Promise<varint> {
-    this.buffer = await this.read(this.buffer, 0, 1);
-    if (this.buffer.length !== 1) {
-      throw new Error("readVarint could not read first byte");
+    const v = await this.readVarintOrEOF();
+    if (v === null) {
+      throw new Error("stream closed");
     }
+    return v;
+  }
+
+  // Returns null if the stream ends cleanly before the first byte.
+  async readVarintOrEOF(): Promise<varint | null> {
+    // BYOB reads transfer the buffer, a detached buffer has byteLength 0.
+    if (this.buffer.buffer.byteLength < 8) {
+      this.buffer = new Uint8Array(8);
+    }
+    const first = await this.readOrEOF(this.buffer, 0, 1);
+    if (!first) {
+      return null;
+    }
+    this.buffer = first;
     const prefix = this.buffer[0]! >> 6;
     const length = 1 << prefix;
     let view = new DataView(this.buffer.buffer, 0, length);
@@ -103,10 +156,12 @@ class Decoder {
         this.buffer = await this.read(this.buffer, 1, 4);
         view = new DataView(this.buffer.buffer, 0, length);
         return view.getUint32(0) & 0x3fffffff;
-      case 8:
+      case 8: {
         this.buffer = await this.read(this.buffer, 1, 8);
         view = new DataView(this.buffer.buffer, 0, length);
-        return view.getBigUint64(0) & 0x3fffffffffffffffn;
+        const v = view.getBigUint64(0) & 0x3fffffffffffffffn;
+        return v <= Number.MAX_SAFE_INTEGER ? Number(v) : v;
+      }
     }
     throw new Error("invalid varint length");
   }
@@ -120,7 +175,7 @@ class Decoder {
       objectId: await this.readVarint(),
       publisherPriority: (await this.readN(1))[0]!,
       objectStatus: await this.readVarint(),
-      objectPayload: await this.readAll(),
+      objectPayload: await this.readAll(MAX_OBJECT_PAYLOAD_LENGTH),
     };
   }
 
@@ -299,15 +354,18 @@ class Decoder {
     };
   }
 
-  async streamHeaderTrackObject(): Promise<StreamHeaderTrackObject> {
-    const groupId = await this.readVarint();
-    const objectId = await this.readVarint();
-    const length = await this.readVarint();
-    if (length > Number.MAX_VALUE) {
-      throw new Error(
-        `cannot read more then ${Number.MAX_VALUE} bytes from stream`
-      );
+  // Returns null if the stream ends cleanly at an object boundary.
+  async streamHeaderTrackObject(): Promise<StreamHeaderTrackObject | null> {
+    const groupId = await this.readVarintOrEOF();
+    if (groupId === null) {
+      return null;
     }
+    const objectId = await this.readVarint();
+    const length = toLength(
+      await this.readVarint(),
+      MAX_OBJECT_PAYLOAD_LENGTH,
+      "object payload"
+    );
     let objectStatus;
     if (length === 0) {
       objectStatus = await this.readVarint();
@@ -316,7 +374,7 @@ class Decoder {
       groupId,
       objectId,
       objectStatus,
-      objectPayload: await this.readN(<number>length),
+      objectPayload: await this.readN(length),
     };
   }
 
@@ -330,20 +388,17 @@ class Decoder {
     };
   }
 
+  // Returns null if the stream ends cleanly at an object boundary.
   async streamHeaderGroupObject(): Promise<StreamHeaderGroupObject | null> {
-    let objectId;
-    try {
-      // stream can be closed if the peer is done sending all objects
-      objectId = await this.readVarint();
-    } catch (err) {
+    const objectId = await this.readVarintOrEOF();
+    if (objectId === null) {
       return null;
     }
-    const length = await this.readVarint();
-    if (length > Number.MAX_VALUE) {
-      throw new Error(
-        `cannot read more then ${Number.MAX_VALUE} bytes from stream`
-      );
-    }
+    const length = toLength(
+      await this.readVarint(),
+      MAX_OBJECT_PAYLOAD_LENGTH,
+      "object payload"
+    );
     let objectStatus;
     if (length === 0) {
       objectStatus = await this.readVarint();
@@ -351,32 +406,30 @@ class Decoder {
     return {
       objectId: objectId,
       objectStatus,
-      objectPayload: await this.readN(<number>length),
+      objectPayload: await this.readN(length),
     };
   }
 
   async string(): Promise<string> {
-    const length = await this.readVarint();
-    if (length > Number.MAX_VALUE) {
-      throw new Error(
-        `cannot read more then ${Number.MAX_VALUE} bytes from stream`
-      );
-    }
-    const data = await this.readN(<number>length);
+    const length = toLength(
+      await this.readVarint(),
+      MAX_STRING_LENGTH,
+      "string"
+    );
+    const data = await this.readN(length);
     return new TextDecoder().decode(data);
   }
 
   async parameter(): Promise<Parameter> {
     const type = await this.readVarint();
-    const length = await this.readVarint();
-    if (length > Number.MAX_VALUE) {
-      throw new Error(
-        `cannot read more then ${Number.MAX_VALUE} bytes from stream`
-      );
-    }
+    const length = toLength(
+      await this.readVarint(),
+      MAX_PARAMETER_VALUE_LENGTH,
+      "parameter value"
+    );
     return {
       type: type,
-      value: await this.readN(<number>length),
+      value: await this.readN(length),
     };
   }
 
@@ -440,6 +493,9 @@ export class ObjectStreamDecoder extends Decoder {
   ): Promise<void> {
     if (this.state === EncoderState.TrackStream) {
       const o = await this.streamHeaderTrackObject();
+      if (!o) {
+        return controller.close();
+      }
       return controller.enqueue({
         type: MessageType.StreamHeaderTrack,
         subscribeId: this.subscribeId!,
@@ -447,7 +503,7 @@ export class ObjectStreamDecoder extends Decoder {
         groupId: o.groupId,
         objectId: o.objectId,
         publisherPriority: this.publisherPriority!,
-        objectStatus: 0,
+        objectStatus: o.objectStatus ?? 0,
         objectPayload: o.objectPayload,
       });
     }
@@ -464,7 +520,7 @@ export class ObjectStreamDecoder extends Decoder {
         groupId: this.groupId!,
         objectId: o.objectId,
         publisherPriority: this.publisherPriority!,
-        objectStatus: 0,
+        objectStatus: o.objectStatus ?? 0,
         objectPayload: o.objectPayload,
       });
     }
@@ -484,6 +540,9 @@ export class ObjectStreamDecoder extends Decoder {
       this.trackAlias = header.trackAlias;
       this.publisherPriority = header.publisherPriority;
       const o = await this.streamHeaderTrackObject();
+      if (!o) {
+        return controller.close();
+      }
       return controller.enqueue({
         type: MessageType.StreamHeaderTrack,
         subscribeId: this.subscribeId!,
@@ -491,7 +550,7 @@ export class ObjectStreamDecoder extends Decoder {
         groupId: o.groupId,
         objectId: o.objectId,
         publisherPriority: this.publisherPriority!,
-        objectStatus: 0,
+        objectStatus: o.objectStatus ?? 0,
         objectPayload: o.objectPayload,
       });
     }
@@ -505,7 +564,7 @@ export class ObjectStreamDecoder extends Decoder {
       this.publisherPriority = header.publisherPriority;
       const o = await this.streamHeaderGroupObject();
       if (!o) {
-        return;
+        return controller.close();
       }
       return controller.enqueue({
         type: MessageType.StreamHeaderGroup,
@@ -514,7 +573,7 @@ export class ObjectStreamDecoder extends Decoder {
         groupId: this.groupId!,
         objectId: o.objectId,
         publisherPriority: this.publisherPriority!,
-        objectStatus: 0,
+        objectStatus: o.objectStatus ?? 0,
         objectPayload: o.objectPayload,
       });
     }
