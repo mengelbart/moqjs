@@ -1,26 +1,29 @@
-import { BufferReader } from "./buffer";
-import { FilterType } from "./control_messages";
-import type { ControlMessage, Subscribe } from "./control_messages";
-import { ControlStream } from "./control_stream";
-import { decodeObjectDatagram } from "./data_messages";
-import { ProtocolError, SessionClosedError, SubscribeError } from "./errors";
+import { TruncatedError } from "./buffer";
+import { ControlStreamReader } from "./control_stream";
+import { MoqError, ProtocolError, SessionClosedError } from "./errors";
 import { noopLogger, sanitize } from "./logger";
 import type { Logger } from "./logger";
-import { MessageType } from "./message_type";
-import { ObjectStreamDecoder } from "./object_stream";
 import { StreamReader } from "./stream_reader";
-import { GroupOrder, TrackSubscription, toMoqObject } from "./subscription";
+import type { SubscribeOptions, Subscription } from "./subscription";
+import type { varint } from "./varint";
+import {
+  ControlMessageType,
+  MOQT_PROTOCOL,
+  encodeSetup,
+  parseGoAway,
+} from "./wire/control";
+import type { SetupOptions } from "./wire/control";
+import { SessionErrorCode, WireError } from "./wire/errors";
+import type { ControlMessageFrame } from "./wire/framing";
+import { StreamType, isSubgroupHeaderType } from "./wire/streams";
 import type {
-  SubscribeFilter,
-  SubscribeOptions,
-  Subscription,
-} from "./subscription";
-import type { ReceiveStream, Transport } from "./webtransport";
+  ReceiveStream,
+  SendStream,
+  Transport,
+  TransportOptions,
+} from "./webtransport";
 
-// Session termination codes
-const NO_ERROR = 0x0;
-const INTERNAL_ERROR = 0x1;
-const PROTOCOL_VIOLATION = 0x3;
+const DEFAULT_IMPLEMENTATION = "moqjs";
 
 export interface ConnectOptions {
   // SHA-256 hashes of the server certificate, as base64 strings or raw bytes.
@@ -28,8 +31,11 @@ export interface ConnectOptions {
   logger?: Logger;
   // Aborting rejects a pending connect or closes the session.
   signal?: AbortSignal;
-  // Called on GOAWAY with the URI to migrate to, empty for the current one.
-  ongoaway?: (newSessionUri: string) => void;
+  // Value of the MOQT_IMPLEMENTATION setup option, empty to omit it.
+  implementation?: string;
+  // Called on GOAWAY with the URI to migrate to, empty for the current one,
+  // and the server's timeout in milliseconds, 0 if none.
+  ongoaway?: (newSessionUri: string, timeout: varint) => void;
 }
 
 export interface SessionCloseInfo {
@@ -70,42 +76,41 @@ function abortable<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
-function encodeGroupOrder(o: GroupOrder): number {
-  switch (o) {
-    case GroupOrder.Publisher:
-      return 0x0;
-    case GroupOrder.Ascending:
-      return 0x1;
-    case GroupOrder.Descending:
-      return 0x2;
+// Session termination code for an error that ends the session.
+function closeCode(err: unknown): number {
+  if (err instanceof WireError) {
+    return err.code;
   }
+  if (err instanceof ProtocolError) {
+    return SessionErrorCode.ProtocolViolation;
+  }
+  return SessionErrorCode.InternalError;
 }
 
-function encodeFilter(
-  f: SubscribeFilter,
-): Pick<
-  Subscribe,
-  "filterType" | "startGroup" | "startObject" | "endGroup" | "endObject"
-> {
-  switch (f.type) {
-    case "latest-group":
-      return { filterType: FilterType.LatestGroup };
-    case "latest-object":
-      return { filterType: FilterType.LatestObject };
-    case "absolute-start":
-      return {
-        filterType: FilterType.AbsoluteStart,
-        startGroup: f.startGroup,
-        startObject: f.startObject,
-      };
-    case "absolute-range":
-      return {
-        filterType: FilterType.AbsoluteRange,
-        startGroup: f.startGroup,
-        startObject: f.startObject,
-        endGroup: f.endGroup,
-        endObject: f.endObject,
-      };
+// Maps a control stream read failure to the error that closes the session.
+function controlStreamError(err: unknown): unknown {
+  if (err instanceof WireError) {
+    return err;
+  }
+  const message =
+    err instanceof TruncatedError
+      ? "control stream closed by peer"
+      : "control stream failed";
+  return new WireError(SessionErrorCode.ClosedControlStream, message, {
+    cause: err,
+  });
+}
+
+function checkProtocol(conn: Transport, logger: Logger) {
+  const protocol = conn.protocol;
+  if (protocol === undefined || protocol === "") {
+    logger.warn(`server did not confirm ${MOQT_PROTOCOL}, continuing`);
+    return;
+  }
+  if (protocol !== MOQT_PROTOCOL) {
+    throw new ProtocolError(
+      `server selected protocol ${sanitize(protocol)}, expected ${MOQT_PROTOCOL}`,
+    );
   }
 }
 
@@ -114,25 +119,30 @@ export class Session {
   // Resolves when the session closes cleanly, rejects with a
   // SessionClosedError if it fails.
   readonly closed: Promise<SessionCloseInfo>;
-  // Called on GOAWAY with the URI to migrate to, empty for the current one.
-  // The session is closed instead if unset.
-  ongoaway?: (newSessionUri: string) => void;
+  // Called on GOAWAY with the URI to migrate to, empty for the current one,
+  // and the server's timeout in milliseconds. The session is closed instead
+  // if unset.
+  ongoaway?: (newSessionUri: string, timeout: varint) => void;
   private conn: Transport;
-  private controlStream: ControlStream;
+  private controlWriter: WritableStreamDefaultWriter<Uint8Array>;
   private logger: Logger;
-  private subscriptions = new Map<number, TrackSubscription>();
-  private nextSubscribeId = 0;
+  private peerControlStream?: ControlStreamReader;
+  private serverSetup?: SetupOptions;
+  private receivedGoAway = false;
   private closeError?: SessionClosedError;
   private resolveClosed!: (info: SessionCloseInfo) => void;
   private rejectClosed!: (err: unknown) => void;
+  private established: Promise<SetupOptions>;
+  private resolveEstablished!: (setup: SetupOptions) => void;
+  private rejectEstablished!: (err: unknown) => void;
 
   private constructor(
     conn: Transport,
-    controlStream: ControlStream,
+    controlStream: SendStream,
     options: ConnectOptions,
   ) {
     this.conn = conn;
-    this.controlStream = controlStream;
+    this.controlWriter = controlStream.getWriter();
     this.logger = options.logger ?? noopLogger;
     this.ongoaway = options.ongoaway;
     this.closed = new Promise((resolve, reject) => {
@@ -140,29 +150,26 @@ export class Session {
       this.rejectClosed = reject;
     });
     this.closed.catch(() => {});
+    this.established = new Promise((resolve, reject) => {
+      this.resolveEstablished = resolve;
+      this.rejectEstablished = reject;
+    });
+    this.established.catch(() => {});
 
-    controlStream.onmessage = (m) => this.handle(m);
-    controlStream
-      .runReadLoop()
-      .then(() =>
-        this.afterTransportEvents(() =>
-          this.fail(new ProtocolError("control stream closed by peer")),
-        ),
-      )
-      .catch((err) =>
-        this.afterTransportEvents(() =>
-          this.fail(new ProtocolError("control stream failed", { cause: err })),
-        ),
-      );
     conn.closed.then(
       (info) =>
         this.terminate(
-          new SessionClosedError(info.closeCode ?? NO_ERROR, info.reason ?? ""),
+          new SessionClosedError(
+            info.closeCode ?? SessionErrorCode.NoError,
+            info.reason ?? "",
+          ),
           true,
         ),
       (err) =>
         this.terminate(
-          new SessionClosedError(NO_ERROR, "transport closed", { cause: err }),
+          new SessionClosedError(SessionErrorCode.NoError, "transport closed", {
+            cause: err,
+          }),
           false,
         ),
     );
@@ -174,7 +181,7 @@ export class Session {
     );
   }
 
-  // Connects to a MoQ relay or publisher and completes the setup handshake.
+  // Connects to a MoQ relay or publisher and exchanges SETUP messages.
   static async connect(
     url: string | URL,
     options: ConnectOptions = {},
@@ -183,7 +190,7 @@ export class Session {
     const signal = options.signal;
     signal?.throwIfAborted();
 
-    const wtOptions: WebTransportOptions = {};
+    const wtOptions: TransportOptions = { protocols: [MOQT_PROTOCOL] };
     if (options.serverCertificateHashes) {
       wtOptions.serverCertificateHashes = options.serverCertificateHashes.map(
         (h) => ({
@@ -194,43 +201,66 @@ export class Session {
     }
     logger.info(`connecting to ${String(url)}`);
     const conn: Transport = new WebTransport(url, wtOptions);
-    let controlStream: ControlStream;
+    let session: Session | undefined;
     try {
       await abortable(conn.ready, signal);
-      logger.debug("WebTransport ready");
-      const bidi = await abortable(conn.createBidirectionalStream(), signal);
-      controlStream = new ControlStream(bidi.readable, bidi.writable);
-      await abortable(controlStream.handshake(), signal);
+      logger.debug(`WebTransport ready with protocol ${conn.protocol}`);
+      checkProtocol(conn, logger);
+      const control = await abortable(
+        conn.createUnidirectionalStream(),
+        signal,
+      );
+      session = new Session(conn, control, options);
+      await abortable(
+        session.setup(options.implementation ?? DEFAULT_IMPLEMENTATION),
+        signal,
+      );
     } catch (err) {
-      const code = err instanceof ProtocolError ? PROTOCOL_VIOLATION : NO_ERROR;
-      try {
-        conn.close({ closeCode: code, reason: "" });
-      } catch {
-        // transport already closed
+      const code =
+        err instanceof ProtocolError
+          ? closeCode(err)
+          : SessionErrorCode.NoError;
+      const reason = err instanceof ProtocolError ? err.message : "";
+      if (session) {
+        session.terminate(
+          new SessionClosedError(code, reason, { cause: err }),
+          false,
+        );
+      } else {
+        try {
+          conn.close({ closeCode: code, reason });
+        } catch {
+          // transport already closed
+        }
       }
       logger.warn("failed to set up session", err);
       throw err;
     }
     logger.info("session established");
 
-    const session = new Session(conn, controlStream, options);
     if (signal) {
-      const onAbort = () => session.close();
+      const s = session;
+      const onAbort = () => s.close();
       signal.addEventListener("abort", onAbort, { once: true });
-      session.closed
+      s.closed
         .catch(() => {})
         .finally(() => signal.removeEventListener("abort", onAbort));
     }
     return session;
   }
 
+  // Setup Options from the server's SETUP.
+  get peerSetup(): SetupOptions {
+    return this.serverSetup ?? {};
+  }
+
   // Closes the session and fails open subscriptions with SessionClosedError.
-  close(code = NO_ERROR, reason = "") {
+  close(code: number = SessionErrorCode.NoError, reason = "") {
     this.terminate(new SessionClosedError(code, reason), true);
   }
 
-  // Subscribes to a track, resolves on SUBSCRIBE_OK and rejects with a
-  // SubscribeError on SUBSCRIBE_ERROR.
+  // Subscribes to a track. Not implemented for draft-23 yet.
+  // eslint-disable-next-line @typescript-eslint/require-await
   async subscribe(
     trackNamespace: string,
     trackName: string,
@@ -239,52 +269,21 @@ export class Session {
     if (this.closeError) {
       throw this.closeError;
     }
-    const signal = options.signal;
-    signal?.throwIfAborted();
-
-    const id = this.nextSubscribeId++;
-    const sub = new TrackSubscription(id, trackNamespace, trackName, {
-      logger: this.logger,
-      sendUnsubscribe: (subscribeId) =>
-        this.controlStream.send({ type: MessageType.Unsubscribe, subscribeId }),
-      remove: (subscribeId) => {
-        if (this.subscriptions.get(subscribeId) === sub) {
-          this.subscriptions.delete(subscribeId);
-        }
-      },
-    });
-    this.subscriptions.set(id, sub);
-    if (signal) {
-      const onAbort = () => sub.cancel(abortReason(signal));
-      signal.addEventListener("abort", onAbort, { once: true });
-      sub.done
-        .catch(() => {})
-        .finally(() => signal.removeEventListener("abort", onAbort));
+    options.signal?.throwIfAborted();
+    if (this.receivedGoAway) {
+      throw new MoqError("session is going away");
     }
-
-    this.logger.debug(
-      `subscribing ${id} to ${sanitize(trackNamespace)}/${sanitize(trackName)}`,
+    throw new MoqError(
+      `cannot subscribe to ${sanitize(trackNamespace)}/${sanitize(trackName)}: SUBSCRIBE is not implemented for ${MOQT_PROTOCOL} yet`,
     );
-    try {
-      await this.controlStream.send({
-        type: MessageType.Subscribe,
-        subscribeId: id,
-        trackAlias: id,
-        trackNamespace,
-        trackName,
-        subscriberPriority: options.priority ?? 0,
-        groupOrder: encodeGroupOrder(
-          options.groupOrder ?? GroupOrder.Ascending,
-        ),
-        ...encodeFilter(options.filter ?? { type: "latest-group" }),
-        subscribeParameters: [],
-      });
-    } catch (err) {
-      sub.fail(err);
-      throw err;
-    }
-    await sub.ready;
-    return sub;
+  }
+
+  // Sends SETUP and resolves once the server's SETUP arrived.
+  private async setup(implementation: string): Promise<SetupOptions> {
+    await this.controlWriter.write(
+      encodeSetup(implementation === "" ? {} : { implementation }),
+    );
+    return this.established;
   }
 
   // Runs f after pending transport events, so a closing transport is
@@ -298,10 +297,11 @@ export class Session {
       return;
     }
     this.logger.error("session failed", err);
-    const code =
-      err instanceof ProtocolError ? PROTOCOL_VIOLATION : INTERNAL_ERROR;
     const reason = err instanceof Error ? err.message : String(err);
-    this.terminate(new SessionClosedError(code, reason, { cause: err }), false);
+    this.terminate(
+      new SessionClosedError(closeCode(err), reason, { cause: err }),
+      false,
+    );
   }
 
   private terminate(err: SessionClosedError, clean: boolean) {
@@ -312,10 +312,7 @@ export class Session {
     this.logger.info(
       `session closed with code ${err.code}: ${sanitize(err.reason)}`,
     );
-    for (const s of this.subscriptions.values()) {
-      s.fail(err);
-    }
-    this.subscriptions.clear();
+    this.rejectEstablished(err.cause ?? err);
     try {
       this.conn.close({ closeCode: err.code, reason: err.reason });
     } catch {
@@ -335,117 +332,119 @@ export class Session {
       if (done) {
         return;
       }
-      this.readIncomingStream(value).catch((err) => {
-        this.logger.debug("object stream ended with error", err);
-      });
+      this.readIncomingStream(value).catch((err) =>
+        this.afterTransportEvents(() => this.fail(err)),
+      );
     }
   }
 
+  // Dispatches an incoming unidirectional stream by its type (§6.4.1).
   private async readIncomingStream(stream: ReceiveStream) {
     const reader = new StreamReader(stream);
-    const decoder = new ObjectStreamDecoder(reader);
-    let sub: TrackSubscription | undefined;
+    let type: varint;
     try {
-      for (;;) {
-        const value = await decoder.next();
-        if (!value) {
-          return;
-        }
-        if (!sub) {
-          sub = this.subscriptions.get(Number(value.subscribeId));
-          if (!sub) {
-            this.logger.debug(
-              `dropping stream for unknown subscription ${value.subscribeId}`,
-            );
-            await reader.cancel().catch(() => {});
-            return;
-          }
-          sub.streamStarted();
-        }
-        if (!(await sub.push(toMoqObject(value)))) {
-          await reader.cancel().catch(() => {});
-          return;
-        }
-      }
+      type = await reader.readWire((r) => r.readVi64());
     } catch (err) {
+      this.logger.debug("stream ended before its type", err);
       await reader.cancel().catch(() => {});
-      throw err;
-    } finally {
-      sub?.streamFinished();
+      return;
+    }
+    if (type === StreamType.Setup) {
+      await this.runControlStream(new ControlStreamReader(reader));
+      return;
+    }
+    if (type === StreamType.Padding) {
+      await reader.discardToEnd().catch(() => {});
+      return;
+    }
+    if (type === StreamType.FetchHeader || isSubgroupHeaderType(type)) {
+      this.logger.debug(
+        this.serverSetup
+          ? `dropping unsupported data stream of type ${type}`
+          : `resetting data stream of type ${type} before setup`,
+      );
+      await reader.cancel().catch(() => {});
+      return;
+    }
+    await reader.cancel().catch(() => {});
+    throw new WireError(
+      SessionErrorCode.InvalidStreamHeader,
+      `unknown stream type ${type}`,
+    );
+  }
+
+  private async runControlStream(cs: ControlStreamReader) {
+    if (this.peerControlStream) {
+      await cs.cancel().catch(() => {});
+      throw new WireError(
+        SessionErrorCode.ProtocolViolation,
+        "peer opened a second control stream",
+      );
+    }
+    this.peerControlStream = cs;
+    try {
+      this.serverSetup = await cs.readSetup();
+    } catch (err) {
+      throw controlStreamError(err);
+    }
+    this.logger.debug(
+      `server implementation: ${sanitize(this.serverSetup.implementation ?? "unknown")}`,
+    );
+    this.resolveEstablished(this.serverSetup);
+    for (;;) {
+      let frame: ControlMessageFrame | null;
+      try {
+        frame = await cs.read();
+      } catch (err) {
+        throw controlStreamError(err);
+      }
+      if (!frame) {
+        throw new WireError(
+          SessionErrorCode.ClosedControlStream,
+          "control stream closed by peer",
+        );
+      }
+      this.handleControlMessage(frame);
+    }
+  }
+
+  private handleControlMessage(frame: ControlMessageFrame) {
+    if (frame.type !== ControlMessageType.GoAway) {
+      throw new WireError(
+        SessionErrorCode.UnexpectedMessage,
+        `unexpected control message type ${frame.type}`,
+      );
+    }
+    if (this.receivedGoAway) {
+      throw new WireError(
+        SessionErrorCode.UnexpectedMessage,
+        "received a second GOAWAY",
+      );
+    }
+    this.receivedGoAway = true;
+    const m = parseGoAway(frame.body);
+    this.logger.info(
+      `received GOAWAY to ${sanitize(m.newSessionUri)} with timeout ${m.timeout} ms`,
+    );
+    if (!this.ongoaway) {
+      this.close(SessionErrorCode.NoError, "going away");
+      return;
+    }
+    try {
+      this.ongoaway(m.newSessionUri, m.timeout);
+    } catch (err) {
+      this.logger.error("ongoaway handler threw", err);
     }
   }
 
   private async readDatagrams() {
     const reader = this.conn.datagrams.readable.getReader();
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done } = await reader.read();
       if (done) {
         return;
       }
-      try {
-        this.handleDatagram(value);
-      } catch (err) {
-        this.logger.debug("dropping malformed datagram", err);
-      }
-    }
-  }
-
-  private handleDatagram(datagram: Uint8Array) {
-    const r = new BufferReader(datagram);
-    const mt = r.readVarint();
-    if (mt !== MessageType.ObjectDatagram) {
-      throw new ProtocolError(`unexpected datagram type: ${mt}`);
-    }
-    const m = decodeObjectDatagram(r);
-    const sub = this.subscriptions.get(Number(m.subscribeId));
-    if (!sub) {
-      this.logger.debug(
-        `dropping datagram for unknown subscription ${m.subscribeId}`,
-      );
-      return;
-    }
-    sub.pushDatagram(toMoqObject(m));
-  }
-
-  private handle(m: ControlMessage) {
-    switch (m.type) {
-      case MessageType.SubscribeOk:
-        this.subscriptions.get(Number(m.subscribeId))?.onSubscribeOk();
-        return;
-      case MessageType.SubscribeError: {
-        this.logger.warn(
-          `subscription ${m.subscribeId} rejected with code ${m.errorCode}: ${sanitize(m.reasonPhrase)}`,
-        );
-        this.subscriptions
-          .get(Number(m.subscribeId))
-          ?.fail(new SubscribeError(m.errorCode, m.reasonPhrase));
-        return;
-      }
-      case MessageType.SubscribeDone:
-        this.logger.debug(
-          `subscription ${m.subscribeId} done with status ${m.statusCode}: ${sanitize(m.reasonPhrase)}`,
-        );
-        this.subscriptions.get(Number(m.subscribeId))?.onSubscribeDone({
-          statusCode: m.statusCode,
-          reason: m.reasonPhrase,
-          finalGroup: m.finalGroup,
-          finalObject: m.finalObject,
-        });
-        return;
-      case MessageType.GoAway:
-        this.logger.info(`received GOAWAY to ${sanitize(m.newSessionURI)}`);
-        if (!this.ongoaway) {
-          this.close(NO_ERROR, "going away");
-          return;
-        }
-        try {
-          this.ongoaway(m.newSessionURI);
-        } catch (err) {
-          this.logger.error("ongoaway handler threw", err);
-        }
-        return;
-      default:
-        this.logger.debug(`ignoring control message type ${m.type}`);
+      this.logger.debug("dropping unsupported datagram");
     }
   }
 }

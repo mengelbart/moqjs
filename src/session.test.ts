@@ -1,9 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BufferWriter } from "./buffer";
-import type { BufferReader } from "./buffer";
 import {
   FilterType,
-  decodeClientSetup,
   decodeControlMessage,
   encodeControlMessage,
 } from "./control_messages";
@@ -14,9 +12,14 @@ import {
   encodeStreamHeaderGroup,
   encodeStreamHeaderGroupObject,
 } from "./data_messages";
-import { ProtocolError, SessionClosedError, SubscribeError } from "./errors";
+import {
+  MoqError,
+  ProtocolError,
+  SessionClosedError,
+  SubscribeError,
+} from "./errors";
 import type { Logger } from "./logger";
-import { CURRENT_SUPPORTED_DRAFT, MessageType } from "./message_type";
+import { MessageType } from "./message_type";
 import { Session } from "./session";
 import { StreamReader } from "./stream_reader";
 import {
@@ -26,7 +29,31 @@ import {
 } from "./subscription";
 import type { MoqObject, Subscription } from "./subscription";
 import { concat, encode } from "./test_util";
-import type { BidirectionalStream, Transport } from "./webtransport";
+import type {
+  BidirectionalStream,
+  SendStream,
+  Transport,
+  TransportOptions,
+} from "./webtransport";
+import {
+  ControlMessageType,
+  MOQT_PROTOCOL,
+  SetupOptionType,
+  encodeGoAway,
+  encodeSetup,
+} from "./wire/control";
+import type { SetupOptions } from "./wire/control";
+import { SessionErrorCode, WireError } from "./wire/errors";
+import {
+  DEFAULT_MAX_CONTROL_MESSAGE_SIZE,
+  encodeControlMessage as encodeFrame,
+  parseBody,
+  readControlMessageBody,
+} from "./wire/framing";
+import { readKeyValuePairs, writeKeyValuePairs } from "./wire/key_value";
+import type { KeyValuePair } from "./wire/key_value";
+import { StreamType } from "./wire/streams";
+import { Writer } from "./wire/buffer";
 
 // Readable stream fed by the test.
 class Pipe<T> {
@@ -58,12 +85,15 @@ let transports: FakeTransport[] = [];
 
 class FakeTransport implements Transport {
   readonly url: string;
-  readonly options?: WebTransportOptions;
+  readonly options?: TransportOptions;
+  readonly protocol: string;
   readonly ready: Promise<undefined>;
   readonly closed: Promise<WebTransportCloseInfo>;
   closeInfo?: WebTransportCloseInfo;
   readonly toClient = new Pipe<Uint8Array>();
   readonly toServer = new Pipe<Uint8Array>();
+  readonly clientUni = new Pipe<Uint8Array>();
+  clientUniStreams = 0;
   readonly uni = new Pipe<ReadableStream<Uint8Array>>();
   readonly dgrams = new Pipe<Uint8Array>();
   readonly incomingUnidirectionalStreams = this.uni.readable;
@@ -71,9 +101,14 @@ class FakeTransport implements Transport {
   private resolveReady!: () => void;
   private resolveClosed!: (info: WebTransportCloseInfo) => void;
 
-  constructor(url: string | URL, options?: WebTransportOptions) {
+  // The URL query parameter "protocol" overrides the negotiated protocol.
+  constructor(url: string | URL, options?: TransportOptions) {
     this.url = String(url);
     this.options = options;
+    this.protocol =
+      new URL(this.url).searchParams.get("protocol") ??
+      options?.protocols?.[0] ??
+      "";
     this.ready = new Promise((resolve) => {
       this.resolveReady = () => resolve(undefined);
     });
@@ -96,27 +131,37 @@ class FakeTransport implements Transport {
     return Promise.resolve({ readable: this.toClient.readable, writable });
   }
 
+  createUnidirectionalStream(): Promise<SendStream> {
+    this.clientUniStreams++;
+    return Promise.resolve(
+      new WritableStream<Uint8Array>({
+        write: (chunk) => {
+          if (this.closeInfo) {
+            throw new Error("transport closed");
+          }
+          this.clientUni.push(chunk.slice());
+        },
+      }),
+    );
+  }
+
   close(info: WebTransportCloseInfo = {}) {
     if (this.closeInfo) {
       return;
     }
     this.closeInfo = info;
     const err = new Error("transport closed");
-    for (const p of [this.toClient, this.toServer, this.uni, this.dgrams]) {
+    for (const p of [
+      this.toClient,
+      this.toServer,
+      this.clientUni,
+      this.uni,
+      this.dgrams,
+    ]) {
       p.error(err);
     }
     this.resolveClosed(info);
   }
-}
-
-// Decodes CLIENT_SETUP in addition to the messages a client accepts.
-function decodeAnyControlMessage(r: BufferReader): ControlMessage {
-  const start = r.offset;
-  if (r.readVarint() === MessageType.ClientSetup) {
-    return decodeClientSetup(r);
-  }
-  r.offset = start;
-  return decodeControlMessage(r);
 }
 
 function encodeMessage(m: ControlMessage): Uint8Array {
@@ -130,18 +175,49 @@ interface OpenedStream {
   close(): void;
 }
 
-// Server side of a fake transport, speaking draft-05 to the client.
+// Server side of a fake transport. Setup and the control streams follow
+// draft-23, the request and data helpers still speak draft-05.
 class FakeServer {
   readonly transport: FakeTransport;
+  control?: OpenedStream;
   private reader: StreamReader;
+  private clientControl: StreamReader;
 
   constructor(transport: FakeTransport) {
     this.transport = transport;
     this.reader = new StreamReader(transport.toServer.readable);
+    this.clientControl = new StreamReader(transport.clientUni.readable);
+  }
+
+  // Reads the client's control stream type and SETUP options.
+  async readClientSetup(): Promise<KeyValuePair[]> {
+    const type = await this.clientControl.readWire((r) => r.readVi64());
+    expect(type).toBe(StreamType.Setup);
+    const body = await this.clientControl.readWire((r) =>
+      readControlMessageBody(r, DEFAULT_MAX_CONTROL_MESSAGE_SIZE),
+    );
+    return parseBody(body, readKeyValuePairs);
+  }
+
+  // Opens the server control stream and sends SETUP.
+  openControlStream(setup: SetupOptions = {}): OpenedStream {
+    this.control = this.openStream();
+    this.control.push(encodeSetup(setup));
+    return this.control;
+  }
+
+  async acceptSetup(setup: SetupOptions = {}): Promise<KeyValuePair[]> {
+    const pairs = await this.readClientSetup();
+    this.openControlStream(setup);
+    return pairs;
+  }
+
+  sendControl(bytes: Uint8Array) {
+    this.control!.push(bytes);
   }
 
   read(): Promise<ControlMessage> {
-    return this.reader.read(decodeAnyControlMessage);
+    return this.reader.read(decodeControlMessage);
   }
 
   async expect<T extends ControlMessage["type"]>(
@@ -154,16 +230,6 @@ class FakeServer {
 
   send(m: ControlMessage) {
     this.transport.toClient.push(encodeMessage(m));
-  }
-
-  async acceptSetup(version: number = CURRENT_SUPPORTED_DRAFT) {
-    const setup = await this.expect(MessageType.ClientSetup);
-    this.send({
-      type: MessageType.ServerSetup,
-      selectedVersion: version,
-      parameters: [],
-    });
-    return setup;
   }
 
   async acceptSubscribe() {
@@ -311,19 +377,88 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function setupMessage(pairs: KeyValuePair[]): Uint8Array {
+  return encodeFrame(ControlMessageType.Setup, (w) =>
+    writeKeyValuePairs(w, pairs),
+  );
+}
+
+function vi64(v: number): Uint8Array {
+  const w = new Writer();
+  w.writeVi64(v);
+  return w.finish().slice();
+}
+
+// Resolves with the error that closed the session.
+async function closeError(session: Session): Promise<SessionClosedError> {
+  const err: unknown = await session.closed.catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(SessionClosedError);
+  return err as SessionClosedError;
+}
+
+async function expectClosedWith(session: Session, code: number) {
+  const err = await closeError(session);
+  expect(err.code).toBe(code);
+  expect(err.cause).toBeInstanceOf(WireError);
+  expect((err.cause as WireError).code).toBe(code);
+  expect(transports[0]!.closeInfo?.closeCode).toBe(code);
+}
+
 describe("Session setup", () => {
-  it("completes the handshake", async () => {
+  it("exchanges SETUP on unidirectional control streams", async () => {
     const pending = Session.connect(SERVER_URL);
     const server = new FakeServer(transports[0]!);
-    const setup = await server.acceptSetup();
-    expect(setup.versions).toEqual([CURRENT_SUPPORTED_DRAFT]);
-    expect(setup.parameters).toEqual([
-      { type: 0, value: new Uint8Array([0x2]) },
+    const pairs = await server.acceptSetup({
+      implementation: "relay/1",
+      maxControlMessageSize: 100000,
+      maxRequestUpdates: 4,
+    });
+    expect(pairs).toEqual([
+      {
+        type: SetupOptionType.MoqtImplementation,
+        value: new TextEncoder().encode("moqjs"),
+      },
     ]);
     const session = await pending;
-    expect(session).toBeInstanceOf(Session);
+    expect(session.peerSetup).toEqual({
+      implementation: "relay/1",
+      maxControlMessageSize: 100000,
+      maxRequestUpdates: 4,
+    });
     expect(transports[0]!.url).toBe(SERVER_URL);
-    expect(transports[0]!.options?.serverCertificateHashes).toBeUndefined();
+    expect(transports[0]!.options).toEqual({ protocols: [MOQT_PROTOCOL] });
+    expect(transports[0]!.clientUniStreams).toBe(1);
+  });
+
+  it("sends a configured MOQT_IMPLEMENTATION or none", async () => {
+    let pending = Session.connect(SERVER_URL, { implementation: "app/2" });
+    let server = new FakeServer(transports[0]!);
+    expect(await server.acceptSetup()).toEqual([
+      {
+        type: SetupOptionType.MoqtImplementation,
+        value: new TextEncoder().encode("app/2"),
+      },
+    ]);
+    await pending;
+
+    pending = Session.connect(SERVER_URL, { implementation: "" });
+    server = new FakeServer(transports[1]!);
+    expect(await server.acceptSetup()).toEqual([]);
+    await pending;
+  });
+
+  it("ignores unknown setup options", async () => {
+    const pending = Session.connect(SERVER_URL);
+    const server = new FakeServer(transports[0]!);
+    await server.readClientSetup();
+    server.openStream().push(
+      setupMessage([
+        { type: 0x0a, value: 1 },
+        { type: 0x0a, value: 2 },
+        { type: 0x2f01, value: new Uint8Array(3) },
+      ]),
+    );
+    expect((await pending).peerSetup).toEqual({});
   });
 
   it("passes certificate hashes to WebTransport", async () => {
@@ -336,12 +471,90 @@ describe("Session setup", () => {
     ]);
   });
 
-  it("rejects a version mismatch and closes the transport", async () => {
+  it("rejects a different negotiated protocol", async () => {
+    const pending = Session.connect(`${SERVER_URL}?protocol=moqt-22`);
+    await expect(pending).rejects.toBeInstanceOf(ProtocolError);
+    expect(transports[0]!.closeInfo?.closeCode).toBe(
+      SessionErrorCode.ProtocolViolation,
+    );
+    expect(transports[0]!.clientUniStreams).toBe(0);
+  });
+
+  it("continues with a warning if no protocol was negotiated", async () => {
+    const logger = recordingLogger();
+    const pending = Session.connect(`${SERVER_URL}?protocol=`, { logger });
+    const server = new FakeServer(transports[0]!);
+    await server.acceptSetup();
+    await pending;
+    expect(logger.lines).toContain(
+      `server did not confirm ${MOQT_PROTOCOL}, continuing`,
+    );
+  });
+
+  it("rejects a server SETUP with PATH", async () => {
     const pending = Session.connect(SERVER_URL);
     const server = new FakeServer(transports[0]!);
-    await server.acceptSetup(0xff000004);
-    await expect(pending).rejects.toBeInstanceOf(ProtocolError);
-    expect(transports[0]!.closeInfo?.closeCode).toBe(0x3);
+    await server.readClientSetup();
+    server
+      .openStream()
+      .push(
+        setupMessage([
+          { type: SetupOptionType.Path, value: new Uint8Array([0x2f]) },
+        ]),
+      );
+    await expect(pending).rejects.toMatchObject({
+      code: SessionErrorCode.InvalidPath,
+    });
+    expect(transports[0]!.closeInfo?.closeCode).toBe(
+      SessionErrorCode.InvalidPath,
+    );
+  });
+
+  it("uses the default size limit for the server SETUP", async () => {
+    const pending = Session.connect(SERVER_URL);
+    const server = new FakeServer(transports[0]!);
+    await server.readClientSetup();
+    const big = new Uint8Array(DEFAULT_MAX_CONTROL_MESSAGE_SIZE);
+    server.openStream().push(
+      setupMessage([
+        { type: 0x0b, value: big.subarray(0, 0xfff0) },
+        { type: 0x0d, value: big.subarray(0, 0x20) },
+      ]),
+    );
+    await expect(pending).rejects.toMatchObject({
+      code: SessionErrorCode.FieldLengthExceeded,
+    });
+  });
+
+  it("rejects when the control stream ends during SETUP", async () => {
+    const pending = Session.connect(SERVER_URL);
+    const server = new FakeServer(transports[0]!);
+    await server.readClientSetup();
+    const s = server.openStream();
+    s.push(setupMessage([]).subarray(0, 2));
+    s.close();
+    await expect(pending).rejects.toMatchObject({
+      code: SessionErrorCode.ClosedControlStream,
+    });
+  });
+
+  it("rejects when the transport closes during setup", async () => {
+    const pending = Session.connect(SERVER_URL);
+    const server = new FakeServer(transports[0]!);
+    await server.readClientSetup();
+    server.transport.close({ closeCode: 7, reason: "no" });
+    await expect(pending).rejects.toMatchObject({ code: 7, reason: "no" });
+  });
+
+  it("resets data streams that arrive before SETUP", async () => {
+    const pending = Session.connect(SERVER_URL);
+    const server = new FakeServer(transports[0]!);
+    await server.readClientSetup();
+    const data = server.openStream();
+    data.push(vi64(0x10));
+    await data.cancelled;
+    server.openControlStream();
+    await pending;
   });
 
   it("rejects when the connect signal aborts during setup", async () => {
@@ -352,6 +565,16 @@ describe("Session setup", () => {
     ac.abort();
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
     expect(transports[0]!.closeInfo).toBeDefined();
+  });
+
+  it("rejects when the connect signal aborts while waiting for SETUP", async () => {
+    const ac = new AbortController();
+    const pending = Session.connect(SERVER_URL, { signal: ac.signal });
+    const server = new FakeServer(transports[0]!);
+    await server.readClientSetup();
+    ac.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(transports[0]!.closeInfo).toEqual({ closeCode: 0, reason: "" });
   });
 
   it("rejects an already aborted signal without connecting", async () => {
@@ -370,7 +593,151 @@ describe("Session setup", () => {
   });
 });
 
-describe("Session subscriptions", () => {
+describe("Session control stream", () => {
+  it("closes with UNEXPECTED_MESSAGE on an unknown message", async () => {
+    const { session, server } = await connect();
+    server.sendControl(encodeFrame(0x3, () => {}));
+    await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+  });
+
+  it("closes with UNEXPECTED_MESSAGE on a second SETUP", async () => {
+    const { session, server } = await connect();
+    server.sendControl(encodeSetup({}));
+    await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+  });
+
+  it("closes with CLOSED_CONTROL_STREAM when the peer ends it", async () => {
+    const { session, server } = await connect();
+    server.control!.close();
+    await expectClosedWith(session, SessionErrorCode.ClosedControlStream);
+  });
+
+  it("closes with CLOSED_CONTROL_STREAM when it ends mid-message", async () => {
+    const { session, server } = await connect();
+    server.sendControl(new Uint8Array([0x10, 0x05, 0x00]));
+    server.control!.close();
+    await expectClosedWith(session, SessionErrorCode.ClosedControlStream);
+  });
+
+  it("closes with FIELD_LENGTH_EXCEEDED on an oversized message", async () => {
+    const { session, server } = await connect();
+    const w = new Writer();
+    w.writeVi64(ControlMessageType.GoAway);
+    w.writeVi64(DEFAULT_MAX_CONTROL_MESSAGE_SIZE + 1);
+    server.sendControl(w.finish().slice());
+    await expectClosedWith(session, SessionErrorCode.FieldLengthExceeded);
+  });
+
+  it("closes with PROTOCOL_VIOLATION on a second control stream", async () => {
+    const { session, server } = await connect();
+    server.openStream().push(encodeSetup({}));
+    await expectClosedWith(session, SessionErrorCode.ProtocolViolation);
+  });
+
+  it("closes with INVALID_STREAM_HEADER on an unknown stream type", async () => {
+    const { session, server } = await connect();
+    const s = server.openStream();
+    s.push(vi64(0x06));
+    await s.cancelled;
+    await expectClosedWith(session, SessionErrorCode.InvalidStreamHeader);
+  });
+
+  it("discards padding streams", async () => {
+    const { session, server } = await connect();
+    const s = server.openStream();
+    s.push(vi64(StreamType.Padding));
+    s.push(new Uint8Array(1000));
+    s.close();
+    server.sendControl(encodeGoAway({ newSessionUri: "", timeout: 0 }));
+    await expect(session.closed).resolves.toEqual({
+      code: 0,
+      reason: "going away",
+    });
+  });
+
+  it("cancels data streams it does not support yet", async () => {
+    const { session, server } = await connect();
+    for (const type of [0x10, 0x7f, StreamType.FetchHeader]) {
+      const s = server.openStream();
+      s.push(vi64(type));
+      await s.cancelled;
+    }
+    session.close();
+    await expect(session.closed).resolves.toEqual({ code: 0, reason: "" });
+  });
+
+  it("ignores a stream that ends before its type", async () => {
+    const { session, server } = await connect();
+    const s = server.openStream();
+    s.push(new Uint8Array([0x80]));
+    s.close();
+    server.sendControl(encodeGoAway({ newSessionUri: "", timeout: 0 }));
+    await expect(session.closed).resolves.toEqual({
+      code: 0,
+      reason: "going away",
+    });
+  });
+
+  it("calls ongoaway with the new session URI and timeout", async () => {
+    const ongoaway = vi.fn();
+    const { session, server } = await connect({ ongoaway });
+    server.sendControl(
+      encodeGoAway({ newSessionUri: "https://b/moq", timeout: 3000 }),
+    );
+    await vi.waitFor(() =>
+      expect(ongoaway).toHaveBeenCalledWith("https://b/moq", 3000),
+    );
+    expect(server.transport.closeInfo).toBeUndefined();
+    await expect(session.subscribe("ns", "track")).rejects.toThrow(
+      "going away",
+    );
+    session.close();
+  });
+
+  it("closes with UNEXPECTED_MESSAGE on a second GOAWAY", async () => {
+    const { session, server } = await connect({ ongoaway: () => {} });
+    const goAway = encodeGoAway({ newSessionUri: "", timeout: 0 });
+    server.sendControl(goAway);
+    server.sendControl(goAway);
+    await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+  });
+
+  it("closes with MALFORMED_MESSAGE on a GOAWAY with trailing bytes", async () => {
+    const { session, server } = await connect();
+    server.sendControl(
+      encodeFrame(ControlMessageType.GoAway, (w) => {
+        w.writeVi64(0);
+        w.writeVi64(0);
+        w.writeVi64(0);
+      }),
+    );
+    await expectClosedWith(session, SessionErrorCode.MalformedMessage);
+  });
+
+  it("closes the session on GOAWAY without a handler", async () => {
+    const { session, server } = await connect();
+    server.sendControl(encodeGoAway({ newSessionUri: "", timeout: 0 }));
+    await expect(session.closed).resolves.toEqual({
+      code: 0,
+      reason: "going away",
+    });
+  });
+});
+
+describe("Session subscribe", () => {
+  it("rejects because SUBSCRIBE is not implemented yet", async () => {
+    const { session } = await connect();
+    const err: unknown = await session
+      .subscribe("ns", "track")
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(MoqError);
+    expect((err as Error).message).toContain("not implemented");
+  });
+});
+
+// Draft-05 subscription tests, to be ported with SUBSCRIBE (C3) and the data
+// plane (C4).
+describe.skip("Session subscriptions", () => {
   it("sends SUBSCRIBE with default options", async () => {
     const { session, server } = await connect();
     const pending = session.subscribe("ns", "track");
@@ -640,9 +1007,7 @@ describe("Session subscriptions", () => {
       session.subscribe("ns", "track", { signal: AbortSignal.abort() }),
     ).rejects.toMatchObject({ name: "AbortError" });
   });
-});
 
-describe("Session termination", () => {
   it("closes the session and fails open subscriptions", async () => {
     const { session, server } = await connect();
     const { sub } = await subscribe(session, server);
@@ -671,39 +1036,28 @@ describe("Session termination", () => {
     session.close();
     await expect(pending).rejects.toBeInstanceOf(SessionClosedError);
   });
+});
+
+describe("Session termination", () => {
+  it("closes the session with a code and reason", async () => {
+    const { session, server } = await connect();
+    session.close(0x10, "bye");
+    await expect(session.closed).resolves.toEqual({
+      code: 0x10,
+      reason: "bye",
+    });
+    expect(server.transport.closeInfo).toEqual({
+      closeCode: 0x10,
+      reason: "bye",
+    });
+    await expect(session.subscribe("ns", "track")).rejects.toBeInstanceOf(
+      SessionClosedError,
+    );
+  });
 
   it("resolves closed when the peer closes the transport", async () => {
     const { session, server } = await connect();
     server.transport.close({ closeCode: 5, reason: "done" });
     await expect(session.closed).resolves.toEqual({ code: 5, reason: "done" });
-  });
-
-  it("fails with a ProtocolError on a malformed control message", async () => {
-    const { session, server } = await connect();
-    server.transport.toClient.push(new Uint8Array([0x3f]));
-    const err: unknown = await session.closed.catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(SessionClosedError);
-    expect((err as SessionClosedError).cause).toBeInstanceOf(ProtocolError);
-    expect(server.transport.closeInfo?.closeCode).toBe(0x3);
-  });
-
-  it("calls ongoaway with the new session URI", async () => {
-    const ongoaway = vi.fn();
-    const { session, server } = await connect({ ongoaway });
-    server.send({ type: MessageType.GoAway, newSessionURI: "https://b/moq" });
-    await vi.waitFor(() =>
-      expect(ongoaway).toHaveBeenCalledWith("https://b/moq"),
-    );
-    expect(server.transport.closeInfo).toBeUndefined();
-    session.close();
-  });
-
-  it("closes the session on GOAWAY without a handler", async () => {
-    const { session, server } = await connect();
-    server.send({ type: MessageType.GoAway, newSessionURI: "" });
-    await expect(session.closed).resolves.toEqual({
-      code: 0,
-      reason: "going away",
-    });
   });
 });

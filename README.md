@@ -2,7 +2,11 @@
 
 TypeScript client for Media over QUIC Transport (MoQT) over WebTransport.
 
-- Implements [draft-ietf-moq-transport-05](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-05).
+- Targets [draft-ietf-moq-transport-23](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-23).
+  The migration from draft-05 is in progress: session setup, the control
+  streams and GOAWAY follow draft-23. SUBSCRIBE and object delivery are not
+  implemented yet, `session.subscribe()` rejects until they are. The
+  subscription API below describes the draft-05 behavior.
 - Subscriber only: the library subscribes to tracks and receives objects. It
   does not announce or publish tracks.
 - Objects are received on unidirectional streams (`OBJECT_STREAM`,
@@ -13,6 +17,12 @@ TypeScript client for Media over QUIC Transport (MoQT) over WebTransport.
 A runtime with the [WebTransport API](https://developer.mozilla.org/docs/Web/API/WebTransport),
 for example a recent Chromium based browser or Firefox. WebTransport is only
 available in secure contexts (HTTPS or `localhost`).
+
+The client offers `moqt-23` through the `protocols` option of the
+`WebTransport` constructor (`WT-Available-Protocols`). If the server selects a
+different protocol, `connect` fails. If the runtime does not support the
+option or the server selects none, the session logs a warning and continues
+with draft-23 SETUP.
 
 ## Install
 
@@ -32,8 +42,9 @@ import {
 
 const session = await Session.connect("https://relay.example.com/moq", {
   logger: console,
-  ongoaway: (newSessionUri) => {
-    // Connect to newSessionUri (empty means the current URI) and resubscribe.
+  ongoaway: (newSessionUri, timeout) => {
+    // Connect to newSessionUri (empty means the current URI) within timeout
+    // milliseconds (0 means none given) and resubscribe.
   },
 });
 
@@ -68,8 +79,14 @@ await session.closed;
 
 ### API overview
 
-- `Session.connect(url, options?)` connects and performs the setup handshake.
-  Options: `serverCertificateHashes`, `logger`, `signal`, `ongoaway`.
+- `Session.connect(url, options?)` connects and exchanges SETUP messages.
+  Options: `serverCertificateHashes`, `logger`, `signal`, `ongoaway` and
+  `implementation` (the `MOQT_IMPLEMENTATION` setup option, default `moqjs`,
+  empty to omit it).
+- `session.peerSetup` holds the setup options the server sent, such as its
+  `implementation` and `maxControlMessageSize`.
+- `ongoaway(newSessionUri, timeout)` is called on GOAWAY. Without it the
+  session closes. `subscribe` rejects after a GOAWAY.
 - `session.subscribe(trackNamespace, trackName, options?)` resolves with a
   `Subscription` after `SUBSCRIBE_OK` and rejects with a `SubscribeError` on
   `SUBSCRIBE_ERROR`. Options: `priority` (default `0`), `groupOrder` (default

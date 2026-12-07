@@ -103,23 +103,6 @@ export interface AnnounceCancel {
   trackNamespace: string;
 }
 
-export interface GoAway {
-  type: MessageType.GoAway;
-  newSessionURI: string;
-}
-
-export interface ClientSetup {
-  type: MessageType.ClientSetup;
-  versions: varint[];
-  parameters: Parameter[];
-}
-
-export interface ServerSetup {
-  type: MessageType.ServerSetup;
-  selectedVersion: varint;
-  parameters: Parameter[];
-}
-
 export type ControlMessage =
   | Subscribe
   | SubscribeUpdate
@@ -131,10 +114,7 @@ export type ControlMessage =
   | AnnounceOk
   | AnnounceError
   | Unannounce
-  | AnnounceCancel
-  | GoAway
-  | ClientSetup
-  | ServerSetup;
+  | AnnounceCancel;
 
 // Encoders and decoders below handle the message body after the type field.
 
@@ -406,51 +386,6 @@ export function decodeAnnounceCancel(r: BufferReader): AnnounceCancel {
   };
 }
 
-export function encodeGoAway(w: BufferWriter, m: GoAway) {
-  w.writeString(m.newSessionURI);
-}
-
-export function decodeGoAway(r: BufferReader): GoAway {
-  return {
-    type: MessageType.GoAway,
-    newSessionURI: r.readString(),
-  };
-}
-
-export function encodeClientSetup(w: BufferWriter, m: ClientSetup) {
-  w.writeVarint(m.versions.length);
-  for (const v of m.versions) {
-    w.writeVarint(v);
-  }
-  encodeParameters(w, m.parameters);
-}
-
-export function decodeClientSetup(r: BufferReader): ClientSetup {
-  const num = r.readVarint();
-  const versions: varint[] = [];
-  for (let i = 0; i < num; i++) {
-    versions.push(r.readVarint());
-  }
-  return {
-    type: MessageType.ClientSetup,
-    versions,
-    parameters: decodeParameters(r),
-  };
-}
-
-export function encodeServerSetup(w: BufferWriter, m: ServerSetup) {
-  w.writeVarint(m.selectedVersion);
-  encodeParameters(w, m.parameters);
-}
-
-export function decodeServerSetup(r: BufferReader): ServerSetup {
-  return {
-    type: MessageType.ServerSetup,
-    selectedVersion: r.readVarint(),
-    parameters: decodeParameters(r),
-  };
-}
-
 // Encodes a control message including its type.
 export function encodeControlMessage(w: BufferWriter, m: ControlMessage) {
   w.writeVarint(m.type);
@@ -477,12 +412,6 @@ export function encodeControlMessage(w: BufferWriter, m: ControlMessage) {
       return encodeUnannounce(w, m);
     case MessageType.AnnounceCancel:
       return encodeAnnounceCancel(w, m);
-    case MessageType.GoAway:
-      return encodeGoAway(w, m);
-    case MessageType.ClientSetup:
-      return encodeClientSetup(w, m);
-    case MessageType.ServerSetup:
-      return encodeServerSetup(w, m);
   }
 }
 
@@ -502,8 +431,6 @@ const controlMessageDecoders: ReadonlyMap<
   [MessageType.AnnounceError, decodeAnnounceError],
   [MessageType.Unannounce, decodeUnannounce],
   [MessageType.AnnounceCancel, decodeAnnounceCancel],
-  [MessageType.GoAway, decodeGoAway],
-  [MessageType.ServerSetup, decodeServerSetup],
 ]);
 
 // Decodes a control message including its type.

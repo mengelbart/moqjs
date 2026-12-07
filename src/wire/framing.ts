@@ -17,6 +17,11 @@ export function readControlMessageFrame(
   maxSize: number,
 ): ControlMessageFrame {
   const type = r.readVi64();
+  return { type, body: readControlMessageBody(r, maxSize) };
+}
+
+// Reads Length and Body of a message whose Type was already read.
+export function readControlMessageBody(r: Reader, maxSize: number): Uint8Array {
   const length = r.readVi64();
   if (length > maxSize) {
     throw new WireError(
@@ -24,7 +29,7 @@ export function readControlMessageFrame(
       `control message length ${length} exceeds limit of ${maxSize} bytes`,
     );
   }
-  return { type, body: r.readBytes(Number(length)) };
+  return r.readBytes(Number(length));
 }
 
 // Parses a message body that must be consumed exactly, else MALFORMED_MESSAGE.

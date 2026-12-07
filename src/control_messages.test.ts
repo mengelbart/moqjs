@@ -4,14 +4,10 @@ import {
   MAX_PARAMETER_VALUE_LENGTH,
   MAX_STRING_LENGTH,
 } from "./buffer";
-import {
-  decodeClientSetup,
-  decodeControlMessage,
-  encodeControlMessage,
-} from "./control_messages";
+import { decodeControlMessage, encodeControlMessage } from "./control_messages";
 import type { ControlMessage } from "./control_messages";
-import { CURRENT_SUPPORTED_DRAFT, MessageType } from "./message_type";
-import { controlMessages, encode, params } from "./test_util";
+import { MessageType } from "./message_type";
+import { controlMessages, encode } from "./test_util";
 
 function decodeAll(bytes: Uint8Array): ControlMessage {
   const r = new BufferReader(bytes);
@@ -29,29 +25,6 @@ describe("control messages", () => {
     },
   );
 
-  it("round trips CLIENT_SETUP", () => {
-    const m: ControlMessage = {
-      type: MessageType.ClientSetup,
-      versions: [CURRENT_SUPPORTED_DRAFT, 0xff000004],
-      parameters: params,
-    };
-    const r = new BufferReader(encode((w) => encodeControlMessage(w, m)));
-    expect(r.readVarint()).toBe(MessageType.ClientSetup);
-    expect(decodeClientSetup(r)).toEqual(m);
-    expect(r.remaining).toBe(0);
-  });
-
-  it("rejects CLIENT_SETUP on receipt", () => {
-    const bytes = encode((w) =>
-      encodeControlMessage(w, {
-        type: MessageType.ClientSetup,
-        versions: [CURRENT_SUPPORTED_DRAFT],
-        parameters: [],
-      }),
-    );
-    expect(() => decodeAll(bytes)).toThrow("unexpected message type: 64");
-  });
-
   it("rejects unknown message types", () => {
     expect(() => decodeAll(encode((w) => w.writeVarint(0x3f)))).toThrow(
       "unexpected message type: 63",
@@ -63,7 +36,7 @@ describe("control messages", () => {
 
   it("rejects strings over the length limit", () => {
     const bytes = encode((w) => {
-      w.writeVarint(MessageType.GoAway);
+      w.writeVarint(MessageType.Unannounce);
       w.writeVarint(MAX_STRING_LENGTH + 1);
     });
     expect(() => decodeAll(bytes)).toThrow("exceeds limit");

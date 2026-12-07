@@ -9,11 +9,19 @@ export interface BidirectionalStream {
   readonly writable: SendStream;
 }
 
+// WebTransportOptions with application protocol negotiation.
+export interface TransportOptions extends WebTransportOptions {
+  protocols?: string[];
+}
+
 export interface Transport {
   readonly ready: Promise<unknown>;
+  // Negotiated application protocol, undefined if the browser lacks support.
+  readonly protocol?: string;
   readonly closed: Promise<WebTransportCloseInfo>;
   readonly incomingUnidirectionalStreams: ReadableStream<ReceiveStream>;
   readonly datagrams: { readonly readable: ReadableStream<Uint8Array> };
   createBidirectionalStream(): Promise<BidirectionalStream>;
+  createUnidirectionalStream(): Promise<SendStream>;
   close(closeInfo?: WebTransportCloseInfo): void;
 }

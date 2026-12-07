@@ -1,7 +1,7 @@
 import { BufferWriter } from "./buffer";
 import { FilterType } from "./control_messages";
 import type { ControlMessage } from "./control_messages";
-import { CURRENT_SUPPORTED_DRAFT, MessageType } from "./message_type";
+import { MessageType } from "./message_type";
 
 // Deterministic PRNG (mulberry32) returning values in [0, 1).
 export function seededRandom(seed: number): () => number {
@@ -182,10 +182,4 @@ export const controlMessages: ControlMessage[] = [
   },
   { type: MessageType.Unannounce, trackNamespace: "ns" },
   { type: MessageType.AnnounceCancel, trackNamespace: "ns" },
-  { type: MessageType.GoAway, newSessionURI: "https://example.com/moq" },
-  {
-    type: MessageType.ServerSetup,
-    selectedVersion: CURRENT_SUPPORTED_DRAFT,
-    parameters: params,
-  },
 ];

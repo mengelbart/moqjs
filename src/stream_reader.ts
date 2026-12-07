@@ -1,5 +1,6 @@
 import { BufferReader, TruncatedError, checkLength } from "./buffer";
 import type { varint } from "./varint";
+import { Reader } from "./wire/buffer";
 
 // Buffered reader that holds one reader for the lifetime of a byte stream.
 export class StreamReader {
@@ -73,8 +74,20 @@ export class StreamReader {
   // Runs a synchronous parser on the buffered bytes and consumes what it read.
   // The parser is retried with more data while it throws TruncatedError.
   async read<T>(parse: (r: BufferReader) => T): Promise<T> {
+    return this.parse((b) => new BufferReader(b), parse);
+  }
+
+  // Like read, with a draft-23 vi64 reader.
+  async readWire<T>(parse: (r: Reader) => T): Promise<T> {
+    return this.parse((b) => new Reader(b), parse);
+  }
+
+  private async parse<R extends { offset: number }, T>(
+    reader: (buf: Uint8Array) => R,
+    parse: (r: R) => T,
+  ): Promise<T> {
     for (;;) {
-      const r = new BufferReader(this.buf.subarray(this.start, this.end));
+      const r = reader(this.buf.subarray(this.start, this.end));
       try {
         const v = parse(r);
         this.start += r.offset;
@@ -106,6 +119,13 @@ export class StreamReader {
       checkLength(this.buffered, max, "payload");
     }
     return this.readBytes(this.buffered);
+  }
+
+  // Reads and drops everything until the end of the stream.
+  async discardToEnd(): Promise<void> {
+    do {
+      this.start = this.end;
+    } while (await this.fill());
   }
 
   async cancel(code?: number): Promise<void> {
