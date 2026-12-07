@@ -91,7 +91,7 @@ export interface SubscribeOptions {
 }
 
 // How a subscription ended. statusCode and streamCount come from
-// PUBLISH_DONE and are absent after a local unsubscribe.
+// PUBLISH_DONE and are absent if it was unsubscribed before PUBLISH_DONE.
 export interface SubscriptionDone {
   statusCode?: varint;
   streamCount?: varint;
@@ -106,7 +106,7 @@ export interface Subscription {
   readonly trackAlias: varint;
   // Milliseconds after which the publisher ends the subscription, 0 if never.
   readonly expires: varint;
-  // Largest Object at the publisher when it sent SUBSCRIBE_OK, if any.
+  // Largest Object from SUBSCRIBE_OK, updated by PUBLISH_STATE_NOTIFY.
   readonly largestObject?: Location;
   readonly trackProperties: KeyValuePair[];
   // Objects of the track. Cancelling it unsubscribes.

@@ -87,7 +87,7 @@ await session.closed;
   Options: `serverCertificateHashes`, `logger`, `signal`, `ongoaway` and
   `implementation` (the `MOQT_IMPLEMENTATION` setup option, default `moqjs`,
   empty to omit it).
-- `session.peerSetup` holds the setup options the server sent, such as its
+- `session.peerSetup` holds the `SetupOptions` the server sent, such as its
   `implementation` and `maxControlMessageSize`.
 - `ongoaway(newSessionUri, timeout)` is called on GOAWAY. Without it the
   session closes. `subscribe` rejects after a GOAWAY.
@@ -110,7 +110,8 @@ await session.closed;
   `reason`, `redirect` for `REDIRECT` and `unsupportedProperties` for
   `UNSUPPORTED_EXTENSION`.
 - `Subscription` exposes `trackAlias`, `expires`, `largestObject` and
-  `trackProperties` from `SUBSCRIBE_OK`.
+  `trackProperties` from `SUBSCRIBE_OK`. `largestObject` is updated by
+  `PUBLISH_STATE_NOTIFY`.
 - `Subscription.readable` is a `ReadableStream<MoqObject>`. Each object has
   `groupId`, `subgroupId` (absent for datagrams), `objectId`, `status`
   (`normal`, `end-of-group` or `end-of-track`), `publisherPriority`,
@@ -122,13 +123,19 @@ await session.closed;
   `STOP_SENDING`), closes the readable and resolves once the subscription has
   ended.
 - `Subscription.done` resolves with the `statusCode` (see `PublishDoneCode`),
-  `streamCount` and `reason` of `PUBLISH_DONE`, or with only a `reason` after
-  `unsubscribe()`. After `PUBLISH_DONE` it waits up to 5 seconds for late data
-  streams. It rejects if the publisher resets the request stream or the
+  `streamCount` and `reason` of `PUBLISH_DONE`, or with only a `reason` if
+  `unsubscribe()` was called before `PUBLISH_DONE`. After `PUBLISH_DONE` it
+  waits up to 5 seconds for late data streams. It rejects if the publisher resets the request stream or the
   session ends first.
-- `session.close(code?, reason?)` closes the session. `session.closed`
-  resolves when the session closes cleanly and rejects with a
-  `SessionClosedError` if it fails.
+- `session.close(code?, reason?)` closes the session, `code` defaults to
+  `SessionErrorCode.NoError`. `session.closed` resolves with the close `code`
+  and `reason` when either side closes the session, and rejects with a
+  `SessionClosedError` if it fails locally (for example on a protocol
+  violation by the peer) or the transport is lost. Open subscriptions fail
+  with a `SessionClosedError` in both cases.
+- Protocol violations by the peer are `ProtocolError`s. A `WireError` is a
+  `ProtocolError` that carries the `SessionErrorCode` the session closes
+  with.
 - Aborting the `signal` passed to `connect` closes the session, aborting the
   `signal` passed to `subscribe` unsubscribes.
 - Logging is disabled unless a `logger` with `debug`, `info`, `warn` and

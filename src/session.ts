@@ -239,8 +239,8 @@ function checkProtocol(conn: Transport, logger: Logger) {
 
 // A MoQ Transport session in the subscriber role.
 export class Session {
-  // Resolves when the session closes cleanly, rejects with a
-  // SessionClosedError if it fails.
+  // Resolves when either side closes the session, rejects with a
+  // SessionClosedError if it fails locally or the transport is lost.
   readonly closed: Promise<SessionCloseInfo>;
   // Called on GOAWAY with the URI to migrate to, empty for the current one,
   // and the server's timeout in milliseconds. The session is closed instead
