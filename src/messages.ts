@@ -112,7 +112,7 @@ export class ObjectStreamEncoder implements ObjectMsg, MessageEncoder {
       await e.writeBytes(this.objectPayload);
       return;
     }
-    throw new Error(`cannot encode unknown message type ${this.type}`);
+    throw new Error(`cannot encode unknown message type ${String(this.type)}`);
   }
 }
 

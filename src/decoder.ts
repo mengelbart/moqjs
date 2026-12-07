@@ -545,11 +545,11 @@ export class ObjectStreamDecoder extends Decoder {
       }
       return controller.enqueue({
         type: MessageType.StreamHeaderTrack,
-        subscribeId: this.subscribeId!,
-        trackAlias: this.trackAlias!,
+        subscribeId: this.subscribeId,
+        trackAlias: this.trackAlias,
         groupId: o.groupId,
         objectId: o.objectId,
-        publisherPriority: this.publisherPriority!,
+        publisherPriority: this.publisherPriority,
         objectStatus: o.objectStatus ?? 0,
         objectPayload: o.objectPayload,
       });
@@ -568,11 +568,11 @@ export class ObjectStreamDecoder extends Decoder {
       }
       return controller.enqueue({
         type: MessageType.StreamHeaderGroup,
-        subscribeId: this.subscribeId!,
-        trackAlias: this.trackAlias!,
-        groupId: this.groupId!,
+        subscribeId: this.subscribeId,
+        trackAlias: this.trackAlias,
+        groupId: this.groupId,
         objectId: o.objectId,
-        publisherPriority: this.publisherPriority!,
+        publisherPriority: this.publisherPriority,
         objectStatus: o.objectStatus ?? 0,
         objectPayload: o.objectPayload,
       });

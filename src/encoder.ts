@@ -11,10 +11,7 @@ export class Encoder {
     this.writer = stream.getWriter();
   }
 
-  async write(
-    chunk: MessageEncoder,
-    _: WritableStreamDefaultController,
-  ): Promise<void> {
+  async write(chunk: MessageEncoder): Promise<void> {
     await chunk.encode(this);
   }
 

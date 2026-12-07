@@ -4,10 +4,8 @@ import type { varint } from "./varint";
 export class Subscription {
   id: varint;
   promise: Promise<ReadableStream>;
-  resolve!: (
-    value: ReadableStream<any> | PromiseLike<ReadableStream<any>>,
-  ) => void;
-  reject!: (reason?: any) => void;
+  resolve!: (value: ReadableStream | PromiseLike<ReadableStream>) => void;
+  reject!: (reason?: unknown) => void;
   subscription: TransformStream<Message, Uint8Array>;
   writer: WritableStreamDefaultWriter<Message>;
   // Set by unsubscribe(), objects received afterwards are discarded

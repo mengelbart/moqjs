@@ -10,9 +10,6 @@ import {
 import { Subscription } from "./subscription";
 import type { Message, ObjectMsg } from "./messages";
 
-// so that tsup doesn't complain when producing the ts declaration file
-type WebTransportReceiveStream = any;
-
 // Time to wait for SUBSCRIBE_DONE after UNSUBSCRIBE before closing locally
 const UNSUBSCRIBE_TIMEOUT_MS = 5000;
 
@@ -79,16 +76,20 @@ export class Session {
         conn = new WebTransport(url);
       }
     } catch (error) {
-      throw new Error(`failed to connect MoQ session: ${error}`);
+      throw new Error(`failed to connect MoQ session: ${String(error)}`, {
+        cause: error,
+      });
     }
     await conn.ready;
     console.log("WebTransport connection ready");
 
     const cs = await conn.createBidirectionalStream();
-    const decoderStream = new ReadableStream(
-      new ControlStreamDecoder(cs.readable),
+    const decoderStream = new ReadableStream<Message>(
+      new ControlStreamDecoder(cs.readable as ReadableStream<Uint8Array>),
     );
-    const encoderStream = new WritableStream(new Encoder(cs.writable));
+    const encoderStream = new WritableStream(
+      new Encoder(cs.writable as WritableStream<Uint8Array>),
+    );
     const controlStream = new ControlStream(decoderStream, encoderStream);
     await controlStream.handshake();
     console.log("handshake done");
@@ -120,13 +121,17 @@ export class Session {
     this.subscriptions.clear();
     try {
       this.conn.close();
-    } catch {}
+    } catch {
+      // connection already closed
+    }
   }
 
   async readIncomingUnidirectionalStreams(conn: WebTransport) {
     console.log("reading incoming streams");
     const uds = conn.incomingUnidirectionalStreams;
-    const reader = uds.getReader();
+    const reader = uds.getReader() as ReadableStreamDefaultReader<
+      ReadableStream<Uint8Array>
+    >;
     while (true) {
       const { done, value } = await reader.read();
       if (done) {
@@ -138,8 +143,7 @@ export class Session {
     }
   }
 
-  // @ts-ignore
-  async readIncomingUniStream(stream: WebTransportReceiveStream) {
+  async readIncomingUniStream(stream: ReadableStream<Uint8Array>) {
     const messageStream = new ReadableStream<ObjectMsg>(
       new ObjectStreamDecoder(stream),
     );
@@ -177,7 +181,7 @@ export class Session {
     }
   }
 
-  async handle(m: Message) {
+  handle(m: Message) {
     switch (m.type) {
       case MessageType.SubscribeOk:
         this.subscriptions.get(Number(m.subscribeId))?.subscribeOk();
