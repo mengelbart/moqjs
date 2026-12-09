@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MoqError,
   ProtocolError,
+  RequestUpdateError,
   SessionClosedError,
   SubscribeError,
 } from "./errors";
@@ -13,7 +14,11 @@ import {
   ObjectStatus,
   PUBLISH_DONE_TIMEOUT_MS,
 } from "./subscription";
-import type { SubscribeOptions, Subscription } from "./subscription";
+import type {
+  SubscribeOptions,
+  Subscription,
+  UpdateOptions,
+} from "./subscription";
 import type {
   BidirectionalStream,
   SendStream,
@@ -59,11 +64,13 @@ import {
   encodePublishStateNotify,
   encodeRedirect,
   encodeRequestError,
+  encodeRequestOk,
   encodeSubscribeOk,
   parseRequestError,
+  parseRequestUpdate,
   parseSubscribe,
 } from "./wire/request";
-import type { Subscribe, SubscribeOk } from "./wire/request";
+import type { RequestUpdate, Subscribe, SubscribeOk } from "./wire/request";
 import { StreamType } from "./wire/streams";
 import { Writer } from "./wire/buffer";
 
@@ -1176,6 +1183,262 @@ describe("Session subscribe", () => {
     );
     await expect(pending).rejects.toBeInstanceOf(SessionClosedError);
   });
+});
+
+describe("Session subscription update", () => {
+  async function expectUpdate(request: ServerRequest): Promise<RequestUpdate> {
+    return parseRequestUpdate(
+      await request.expect(ControlMessageType.RequestUpdate),
+    );
+  }
+
+  function requestOk(parameters: MessageParameters = {}): Uint8Array {
+    return encodeRequestOk({ parameters, trackProperties: [] });
+  }
+
+  it("sends REQUEST_UPDATE with a new request ID and resolves on REQUEST_OK", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(
+      session,
+      server,
+      {},
+      { parameters: { expires: 1000 } },
+    );
+    expect(sub.expires).toBe(1000);
+    const pending = sub.update();
+    expect(await expectUpdate(request)).toEqual({
+      requestId: 2,
+      parameters: {},
+    });
+    request.send(
+      requestOk({ expires: 5000, largestObject: { group: 4, object: 2 } }),
+    );
+    await pending;
+    expect(sub.expires).toBe(5000);
+    expect(sub.largestObject).toEqual({ group: 4, object: 2 });
+    const { msg } = await subscribe(session, server);
+    expect(msg.requestId).toBe(4);
+  });
+
+  it("keeps expires when REQUEST_OK omits it", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(
+      session,
+      server,
+      {},
+      { parameters: { expires: 1000 } },
+    );
+    const pending = sub.update({ priority: 1 });
+    await expectUpdate(request);
+    request.send(requestOk());
+    await pending;
+    expect(sub.expires).toBe(1000);
+  });
+
+  it.each<[UpdateOptions, MessageParameters]>([
+    [{ paused: true }, { paused: true }],
+    [{ paused: false }, { paused: false }],
+    [{ priority: 3 }, { subscriberPriority: 3 }],
+    [
+      { filter: { type: "absolute-start", startGroup: 5, startObject: 0 } },
+      {
+        locationFilter: {
+          type: LocationFilterType.AbsoluteStart,
+          start: { group: 5, object: 0 },
+        },
+      },
+    ],
+    [{ filter: null }, { locationFilter: { type: LocationFilterType.None } }],
+  ])("encodes update options %j", async (options, parameters) => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    sub.update(options).catch(() => {});
+    expect((await expectUpdate(request)).parameters).toEqual(parameters);
+  });
+
+  it("subscribes paused", async () => {
+    const { session, server } = await connect();
+    session.subscribe(["ns"], "track", { paused: true }).catch(() => {});
+    expect((await server.acceptSubscribe()).msg.parameters).toEqual({
+      paused: true,
+    });
+  });
+
+  it("settles updates in order", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    const first = sub.update({ paused: true });
+    const second = sub.update({ paused: false });
+    expect((await expectUpdate(request)).requestId).toBe(2);
+    expect((await expectUpdate(request)).requestId).toBe(4);
+    request.send(requestOk({ expires: 1 }));
+    await first;
+    expect(sub.expires).toBe(1);
+    request.send(requestOk({ expires: 2 }));
+    await second;
+    expect(sub.expires).toBe(2);
+  });
+
+  it("waits while MAX_REQUEST_UPDATES updates are outstanding", async () => {
+    const pendingSession = Session.connect(SERVER_URL);
+    const server = new FakeServer(transports[0]!);
+    await server.acceptSetup({ maxRequestUpdates: 1 });
+    const session = await pendingSession;
+    const { sub, request } = await subscribe(session, server);
+    const first = sub.update({ priority: 1 });
+    const second = sub.update({ priority: 2 });
+    expect((await expectUpdate(request)).parameters).toEqual({
+      subscriberPriority: 1,
+    });
+    let sent = false;
+    const next = expectUpdate(request).then((m) => {
+      sent = true;
+      return m;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(sent).toBe(false);
+    request.send(requestOk());
+    await first;
+    expect(await next).toEqual({
+      requestId: 4,
+      parameters: { subscriberPriority: 2 },
+    });
+    request.send(requestOk());
+    await second;
+  });
+
+  it("frees the update slot when the write fails", async () => {
+    const pendingSession = Session.connect(SERVER_URL);
+    const server = new FakeServer(transports[0]!);
+    await server.acceptSetup({ maxRequestUpdates: 1 });
+    const session = await pendingSession;
+    const { sub, request } = await subscribe(session, server);
+    const stream = sub as unknown as {
+      request: { write(bytes: Uint8Array): Promise<void> };
+    };
+    const write = vi
+      .spyOn(stream.request, "write")
+      .mockRejectedValueOnce(new Error("write failed"));
+    await expect(sub.update()).rejects.toThrow("failed to send REQUEST_UPDATE");
+    write.mockRestore();
+    const pending = sub.update();
+    // Request IDs are not reused after a failed update.
+    expect((await expectUpdate(request)).requestId).toBe(4);
+    request.send(requestOk());
+    await pending;
+  });
+
+  it("rejects with RequestUpdateError on REQUEST_ERROR", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    const first = sub.update({ priority: 1 });
+    const second = sub.update({ priority: 2 });
+    await expectUpdate(request);
+    await expectUpdate(request);
+    request.send(
+      encodeRequestError({
+        errorCode: RequestErrorCode.InvalidRange,
+        retryInterval: 0,
+        reason: "bad",
+        details: [],
+      }),
+    );
+    const err: unknown = await first.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RequestUpdateError);
+    expect(err).toMatchObject({
+      code: RequestErrorCode.InvalidRange,
+      reason: "bad",
+    });
+    await expect(second).rejects.toBe(err);
+    await expect(sub.update()).rejects.toThrow("not active");
+    request.send(
+      encodePublishDone({
+        statusCode: PublishDoneCode.UpdateFailed,
+        streamCount: 0,
+        reason: "",
+      }),
+    );
+    await expect(sub.done).resolves.toMatchObject({
+      statusCode: PublishDoneCode.UpdateFailed,
+    });
+    expect(server.transport.closeInfo).toBeUndefined();
+  });
+
+  it("accepts the response to an outstanding update after PUBLISH_DONE", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    const pending = sub.update();
+    await expectUpdate(request);
+    request.send(
+      encodePublishDone({ statusCode: 0, streamCount: 0, reason: "" }),
+    );
+    await sub.done;
+    await expect(pending).rejects.toThrow("subscription ended");
+    await expect(sub.update()).rejects.toThrow("not active");
+    request.send(requestOk());
+    request.fin();
+    await request.bidi.finished;
+    expect(server.transport.closeInfo).toBeUndefined();
+  });
+
+  it("rejects outstanding updates on unsubscribe", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    const pending = sub.update();
+    await expectUpdate(request);
+    await sub.unsubscribe();
+    await expect(pending).rejects.toThrow("subscription ended");
+  });
+
+  it("rejects outstanding updates when the session closes", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    const pending = sub.update();
+    await expectUpdate(request);
+    session.close();
+    await expect(pending).rejects.toBeInstanceOf(SessionClosedError);
+    await expect(sub.update()).rejects.toThrow("not active");
+  });
+
+  it("closes with INVALID_FIELD on REQUEST_OK with track properties", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    sub.update().catch(() => {});
+    await expectUpdate(request);
+    request.send(
+      encodeRequestOk({
+        parameters: {},
+        trackProperties: [{ type: 0x2, value: 1 }],
+      }),
+    );
+    await expectClosedWith(session, SessionErrorCode.InvalidField);
+  });
+
+  it.each([
+    ["REQUEST_OK", () => requestOk()],
+    [
+      "REQUEST_ERROR",
+      () =>
+        encodeRequestError({
+          errorCode: 0,
+          retryInterval: 0,
+          reason: "",
+          details: [],
+        }),
+    ],
+  ])(
+    "closes with UNEXPECTED_MESSAGE on %s without an outstanding update",
+    async (_, message) => {
+      const { session, server } = await connect();
+      const { sub, request } = await subscribe(session, server);
+      const pending = sub.update();
+      await expectUpdate(request);
+      request.send(requestOk());
+      await pending;
+      request.send(message());
+      await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+    },
+  );
 });
 
 describe("Session incoming requests", () => {

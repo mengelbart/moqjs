@@ -103,6 +103,7 @@ await session.closed;
     `absolute-start` (`startGroup`, `startObject`), `absolute-start-group-end`
     (adds `endGroup`) or `absolute-range` (adds `endGroup`, `endObject`).
     Without a filter the publisher sends all objects.
+  - `paused`: starts the subscription paused.
   - `signal`: aborting rejects a pending subscribe or unsubscribes.
   - `ongoaway(newSessionUri, timeout)`: called on `GOAWAY` on the request
     stream.
@@ -112,6 +113,15 @@ await session.closed;
 - `Subscription` exposes `trackAlias`, `expires`, `largestObject` and
   `trackProperties` from `SUBSCRIBE_OK`. `largestObject` is updated by
   `PUBLISH_STATE_NOTIFY`.
+- `Subscription.update(options?)` sends `REQUEST_UPDATE` on the request stream
+  and resolves on `REQUEST_OK`, which updates `expires` and `largestObject`
+  if present. Options, omitted ones stay unchanged: `paused` pauses or
+  resumes delivery, `priority` sets the subscriber priority, `filter`
+  replaces the filter and `null` removes it. An update without options asks
+  the publisher to extend `expires`. Updates wait while the server's
+  `MAX_REQUEST_UPDATES` are outstanding. On `REQUEST_ERROR` all outstanding
+  updates reject with a `RequestUpdateError` carrying `code`,
+  `retryInterval` and `reason`, and the publisher ends the subscription.
 - `Subscription.readable` is a `ReadableStream<MoqObject>`. Each object has
   `groupId`, `subgroupId` (absent for datagrams), `objectId`, `status`
   (`normal`, `end-of-group` or `end-of-track`), `publisherPriority`,

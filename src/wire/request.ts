@@ -97,6 +97,29 @@ const SUBSCRIBE_OK_PARAMETERS: ReadonlySet<ParameterType> = new Set([
   ParameterType.LargestObject,
 ]);
 
+// Parameters of REQUEST_UPDATE for any request type (§9.5).
+const REQUEST_UPDATE_PARAMETERS: ReadonlySet<ParameterType> = new Set([
+  ParameterType.ObjectDeliveryTimeout,
+  ParameterType.AuthorizationToken,
+  ParameterType.SubgroupDeliveryTimeout,
+  ParameterType.Paused,
+  ParameterType.SubscriberPriority,
+  ParameterType.LocationFilter,
+  ParameterType.FillParameters,
+  ParameterType.SubgroupFilter,
+  ParameterType.ObjectIdFilter,
+  ParameterType.PriorityFilter,
+  ParameterType.ObjectPropertyFilter,
+  ParameterType.TrackPropertyFilter,
+  ParameterType.NewGroupRequest,
+  ParameterType.TrackNamespacePrefix,
+]);
+
+const REQUEST_OK_PARAMETERS: ReadonlySet<ParameterType> = new Set([
+  ParameterType.Expires,
+  ParameterType.LargestObject,
+]);
+
 const PUBLISH_STATE_NOTIFY_PARAMETERS: ReadonlySet<ParameterType> = new Set([
   ParameterType.LargestObject,
   ParameterType.Paused,
@@ -162,6 +185,53 @@ export function parseSubscribeOk(body: Uint8Array): SubscribeOk {
   return parseBody(body, (r) => ({
     trackAlias: r.readVi64(),
     parameters: readMessageParameters(r, SUBSCRIBE_OK_PARAMETERS),
+    trackProperties: readKeyValuePairs(r),
+  }));
+}
+
+// REQUEST_UPDATE (§9.5).
+export interface RequestUpdate {
+  requestId: varint;
+  parameters: MessageParameters;
+}
+
+export function encodeRequestUpdate(
+  m: RequestUpdate,
+  maxSize?: number,
+): Uint8Array {
+  return encodeControlMessage(
+    ControlMessageType.RequestUpdate,
+    (w) => {
+      w.writeVi64(m.requestId);
+      writeMessageParameters(w, m.parameters);
+    },
+    maxSize,
+  );
+}
+
+export function parseRequestUpdate(body: Uint8Array): RequestUpdate {
+  return parseBody(body, (r) => ({
+    requestId: r.readVi64(),
+    parameters: readMessageParameters(r, REQUEST_UPDATE_PARAMETERS),
+  }));
+}
+
+// REQUEST_OK (§9.3).
+export interface RequestOk {
+  parameters: MessageParameters;
+  trackProperties: KeyValuePair[];
+}
+
+export function encodeRequestOk(m: RequestOk): Uint8Array {
+  return encodeControlMessage(ControlMessageType.RequestOk, (w) => {
+    writeMessageParameters(w, m.parameters);
+    writeKeyValuePairs(w, m.trackProperties);
+  });
+}
+
+export function parseRequestOk(body: Uint8Array): RequestOk {
+  return parseBody(body, (r) => ({
+    parameters: readMessageParameters(r, REQUEST_OK_PARAMETERS),
     trackProperties: readKeyValuePairs(r),
   }));
 }

@@ -41,6 +41,23 @@ export class SubscribeError extends MoqError {
   }
 }
 
+// The publisher rejected a subscription update with REQUEST_ERROR and ends
+// the subscription. reason is the unsanitized peer text.
+export class RequestUpdateError extends MoqError {
+  readonly code: varint;
+  // Minimum time in milliseconds before retrying, plus one. 0 means do not retry.
+  readonly retryInterval: varint;
+  readonly reason: string;
+
+  constructor(e: RequestError) {
+    super(`request update error ${e.errorCode}: ${sanitize(e.reason)}`);
+    this.name = "RequestUpdateError";
+    this.code = e.errorCode;
+    this.retryInterval = e.retryInterval;
+    this.reason = e.reason;
+  }
+}
+
 // The session ended while an operation was pending or a subscription was open.
 export class SessionClosedError extends MoqError {
   readonly code: number;
