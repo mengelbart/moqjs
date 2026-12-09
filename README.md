@@ -6,10 +6,12 @@ TypeScript client for Media over QUIC Transport (MoQT) over WebTransport.
   Session setup, the control streams, GOAWAY, SUBSCRIBE, FETCH and
   TRACK_STATUS on request streams, subgroup streams, object datagrams, fetch
   streams and subscription fill streams follow draft-23.
-- Subscriber only: the library subscribes to tracks and receives objects. It
-  does not announce or publish tracks.
-- Requests the server initiates (for example `PUBLISH`) are rejected with
-  `REQUEST_ERROR` `NOT_SUPPORTED`.
+- Subscriber and publisher: the library subscribes to tracks and receives
+  objects, and publishes tracks with `SUBSCRIBE`, `PUBLISH` and
+  `PUBLISH_NAMESPACE`.
+- Requests the server initiates other than `SUBSCRIBE` and `PUBLISH` (for
+  example `PUBLISH_NAMESPACE`) are rejected with `REQUEST_ERROR`
+  `NOT_SUPPORTED`.
 
 ## Requirements
 
@@ -185,6 +187,61 @@ await session.closed;
 - Logging is disabled unless a `logger` with `debug`, `info`, `warn` and
   `error` methods is passed. Strings received from the peer are escaped and
   truncated before they are logged.
+
+### Publishing
+
+```ts
+const track = session.createTrack(["live", "channel"], "video", {
+  publisherPriority: 64,
+  subgroupDeliveryTimeout: 2000,
+});
+const ns = await session.publishNamespace(["live", "channel"]);
+// Optionally push the track to the relay instead of waiting for SUBSCRIBE.
+const publication = await track.publish();
+
+const group = track.openSubgroup(0, { endOfGroup: true });
+group.write({ objectId: 0, payload: keyframe });
+group.write({ objectId: 1, payload: delta });
+group.close();
+track.sendDatagram({ groupId: 1, objectId: 0, payload: audio });
+
+await track.close(); // PUBLISH_DONE to all subscribers
+ns.withdraw();
+```
+
+- `session.createTrack(trackNamespace, trackName, options?)` creates a track.
+  `SUBSCRIBE` requests for it are answered with `SUBSCRIBE_OK`, others with
+  `REQUEST_ERROR` `DOES_NOT_EXIST` unless the `onsubscribe(trackNamespace,
+trackName)` handler returns a track created with `createTrack`. Options set
+  Track Properties: `publisherPriority`, `groupOrder`,
+  `objectDeliveryTimeout`, `subgroupDeliveryTimeout` (milliseconds) and
+  further `properties`.
+- `track.openSubgroup(groupId, options?)` returns a `SubgroupWriter`. Each
+  Established subscription receives the subgroup on its own stream, opened
+  with the first object it accepts. Options: `subgroupId` (default 0),
+  `publisherPriority`, `endOfGroup` and `objectProperties` (default true).
+  `write(object)` queues an object with increasing `objectId`, `close()` ends
+  the streams with FIN and `abort()` resets them.
+- `track.sendDatagram(object)` sends an object as a datagram to every
+  matching subscription.
+- Subscriptions honor the `LOCATION_FILTER`, `PAUSED`, subscriber priority,
+  group order and delivery timeout parameters of `SUBSCRIBE` and
+  `REQUEST_UPDATE`. Streams use the WebTransport `sendOrder` to schedule by
+  subscriber priority, publisher priority, group order and Subgroup ID.
+  Objects that exceed the object delivery timeout before they are handed to
+  the transport reset their stream with `DELIVERY_TIMEOUT`, as do streams not
+  closed within the subgroup delivery timeout. `FILL_PARAMETERS` and range
+  filters are rejected.
+- `track.publish(options?)` sends `PUBLISH` and resolves with a
+  `Publication` after `PUBLISH_OK`. Objects are sent from the next object on.
+  `publication.stop(statusCode?, reason?)` sends `PUBLISH_DONE`.
+- `track.close(statusCode?, reason?)` closes all streams and ends all
+  subscriptions with `PUBLISH_DONE` (default `TRACK_ENDED`).
+- `session.publishNamespace(prefix, options?)` sends `PUBLISH_NAMESPACE` and
+  resolves with a `PublishedNamespace` after `REQUEST_OK`. `withdraw()`
+  cancels the request, `done` rejects if the subscriber cancels it.
+- `PUBLISH` and `PUBLISH_NAMESPACE` reject with a `PublishError` on
+  `REQUEST_ERROR`.
 
 ### Local development with self-signed certificates
 

@@ -27,10 +27,22 @@ export type {
   TrackEvent,
   TracksSubscription,
 } from "./discovery";
+export type {
+  DatagramObject,
+  OutgoingObject,
+  Publication,
+  PublishOptions,
+  OutgoingTrack,
+  SubgroupOptions,
+  SubgroupWriter,
+  TrackOptions,
+} from "./published_track";
+export type { PublishNamespaceOptions, PublishedNamespace } from "./publisher";
 export {
   FetchError,
   MoqError,
   ProtocolError,
+  PublishError,
   RequestUpdateError,
   SessionClosedError,
   SubscribeError,

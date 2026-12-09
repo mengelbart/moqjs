@@ -214,7 +214,10 @@ class FakeTransport implements Transport {
   readonly dgrams = new Pipe<Uint8Array>();
   readonly incomingUnidirectionalStreams = this.uni.readable;
   readonly incomingBidirectionalStreams = this.serverBidi.readable;
-  readonly datagrams = { readable: this.dgrams.readable };
+  readonly datagrams = {
+    readable: this.dgrams.readable,
+    writable: new WritableStream<Uint8Array>(),
+  };
   private resolveReady!: () => void;
   private resolveClosed!: (info: WebTransportCloseInfo) => void;
 

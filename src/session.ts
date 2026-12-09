@@ -19,6 +19,9 @@ import { TrackFetch, fetchRange } from "./fetch";
 import type { Fetch, FetchContext, FetchOptions, FillOptions } from "./fetch";
 import { noopLogger, sanitize } from "./logger";
 import type { Logger } from "./logger";
+import type { OutgoingTrack, TrackOptions } from "./published_track";
+import { Publisher } from "./publisher";
+import type { PublishNamespaceOptions, PublishedNamespace } from "./publisher";
 import { RequestStream } from "./request_stream";
 import { StreamReader } from "./stream_reader";
 import { SubgroupStream } from "./subgroup_stream";
@@ -117,6 +120,13 @@ export interface ConnectOptions {
   // Called on GOAWAY with the URI to migrate to, empty for the current one,
   // and the server's timeout in milliseconds, 0 if none.
   ongoaway?: (newSessionUri: string, timeout: varint) => void;
+  // Called on SUBSCRIBE for a track not created with createTrack. Returning
+  // a track created with createTrack accepts the subscription, undefined
+  // rejects it with DOES_NOT_EXIST.
+  onsubscribe?: (
+    trackNamespace: TrackNamespace,
+    trackName: Uint8Array,
+  ) => OutgoingTrack | undefined;
 }
 
 export interface SessionCloseInfo {
@@ -343,7 +353,7 @@ function checkProtocol(conn: Transport, logger: Logger) {
   }
 }
 
-// A MoQ Transport session in the subscriber role.
+// A MoQ Transport session in the subscriber and publisher roles.
 export class Session {
   // Resolves when either side closes the session, rejects with a
   // SessionClosedError if it fails locally or the transport is lost.
@@ -352,6 +362,13 @@ export class Session {
   // and the server's timeout in milliseconds. The session is closed instead
   // if unset.
   ongoaway?: (newSessionUri: string, timeout: varint) => void;
+  // Called on SUBSCRIBE for a track not created with createTrack. Returning
+  // a track created with createTrack accepts the subscription, undefined
+  // rejects it with DOES_NOT_EXIST.
+  onsubscribe?: (
+    trackNamespace: TrackNamespace,
+    trackName: Uint8Array,
+  ) => OutgoingTrack | undefined;
   private conn: Transport;
   private controlWriter: WritableStreamDefaultWriter<Uint8Array>;
   private logger: Logger;
@@ -374,6 +391,7 @@ export class Session {
   // Open SUBSCRIBE_NAMESPACE and SUBSCRIBE_TRACKS requests by Request ID.
   private discoveries = new Map<varint, NamespaceRequest | TracksRequest>();
   private discoveryContext: DiscoveryContext;
+  private publisher: Publisher;
   private closeError?: SessionClosedError;
   private resolveClosed!: (info: SessionCloseInfo) => void;
   private rejectClosed!: (err: unknown) => void;
@@ -390,6 +408,7 @@ export class Session {
     this.controlWriter = controlStream.getWriter();
     this.logger = options.logger ?? noopLogger;
     this.ongoaway = options.ongoaway;
+    this.onsubscribe = options.onsubscribe;
     this.closed = new Promise((resolve, reject) => {
       this.resolveClosed = resolve;
       this.rejectClosed = reject;
@@ -420,6 +439,22 @@ export class Session {
       afterTransportEvents: (f) => this.afterTransportEvents(f),
       remove: (req) => this.discoveries.delete(req.requestId),
     };
+    this.publisher = new Publisher({
+      logger: this.logger,
+      conn,
+      nextRequestId: () => {
+        const id = this.nextRequestId;
+        this.nextRequestId += 2;
+        return id;
+      },
+      checkPeerRequestId: (id) => this.checkPeerRequestId(id),
+      maxControlMessageSize: () => this.peerMaxControlMessageSize,
+      closeError: () => this.closeError,
+      goingAway: () => this.receivedGoAway,
+      fail: (err) => this.afterTransportEvents(() => this.fail(err)),
+      later: (f) => this.afterTransportEvents(f),
+      onsubscribe: (ns, name) => this.onsubscribe?.(ns, name),
+    });
 
     conn.closed.then(
       (info) =>
@@ -869,6 +904,32 @@ export class Session {
     }
     await req.ready;
     return req;
+  }
+
+  // Creates a track to publish. Strings are encoded as UTF-8. Incoming
+  // SUBSCRIBE requests for it are accepted until it is closed.
+  createTrack(
+    trackNamespace: (string | Uint8Array)[],
+    trackName: string | Uint8Array,
+    options: TrackOptions = {},
+  ): OutgoingTrack {
+    return this.publisher.createTrack(
+      trackNamespace.map(toBytes),
+      toBytes(trackName),
+      options,
+    );
+  }
+
+  // Advertises a track namespace prefix with PUBLISH_NAMESPACE. Resolves
+  // after PUBLISH_NAMESPACE_OK, rejects with PublishError on REQUEST_ERROR.
+  publishNamespace(
+    trackNamespacePrefix: (string | Uint8Array)[],
+    options: PublishNamespaceOptions = {},
+  ): Promise<PublishedNamespace> {
+    return this.publisher.publishNamespace(
+      trackNamespacePrefix.map(toBytes),
+      options,
+    );
   }
 
   // Message size limit from the server's SETUP.
@@ -1377,6 +1438,7 @@ export class Session {
     for (const req of [...this.discoveries.values()]) {
       req.close(err);
     }
+    this.publisher.terminate(err);
     for (const alias of [...this.aliasWaiters.keys()]) {
       this.wakeAliasWaiters(alias);
     }
@@ -1608,7 +1670,8 @@ export class Session {
     }
   }
 
-  // Answers a server-initiated request with REQUEST_ERROR (§6.4.2.3).
+  // Answers a server-initiated request, unsupported ones with REQUEST_ERROR
+  // (§6.4.2.3).
   private async rejectIncomingRequest(stream: BidirectionalStream) {
     const request = new RequestStream(stream);
     let frame: ControlMessageFrame | null;
@@ -1664,6 +1727,10 @@ export class Session {
         return;
       }
     }
+    if (frame.type === ControlMessageType.Subscribe) {
+      await this.publisher.handleSubscribe(request, frame.body);
+      return;
+    }
     this.logger.debug(
       `rejecting unsupported request ${requestId} of type ${frame.type}`,
     );
@@ -1703,6 +1770,16 @@ export class Session {
       this.afterTransportEvents(() => this.fail(err)),
     );
     tracks.onPublish(new IncomingTrack(sub));
+  }
+
+  private checkPeerRequestId(id: varint) {
+    if (!isOddType(id) || this.peerRequestIds.has(id)) {
+      throw new WireError(
+        SessionErrorCode.InvalidRequestId,
+        `invalid request ID ${id} from server`,
+      );
+    }
+    this.peerRequestIds.add(id);
   }
 
   private async readDatagrams() {
