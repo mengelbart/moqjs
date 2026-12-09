@@ -64,16 +64,32 @@ import {
   encodePublishDone,
   encodePublishStateNotify,
   encodeRedirect,
+  encodePublish,
   encodeRequestError,
   encodeRequestOk,
   encodeSubscribeOk,
   encodeTrackStatusOk,
   parseRequestError,
   parseRequestUpdate,
+  parseRequestOk,
   parseSubscribe,
   parseTrackStatus,
 } from "./wire/request";
-import type { RequestUpdate, Subscribe, SubscribeOk } from "./wire/request";
+import type {
+  Publish,
+  RequestUpdate,
+  Subscribe,
+  SubscribeOk,
+} from "./wire/request";
+import {
+  encodeNamespace,
+  encodeNamespaceDone,
+  encodePublishSkipped,
+  parseSubscribeNamespace,
+  parseSubscribeTracks,
+} from "./wire/namespace";
+import type { NamespaceRequest } from "./wire/namespace";
+import type { NamespaceEvent, PublishedTrack, TrackEvent } from "./discovery";
 import { StreamType } from "./wire/streams";
 import { Writer } from "./wire/buffer";
 import { FetchError } from "./errors";
@@ -1653,9 +1669,12 @@ describe("Session trackStatus", () => {
 
 describe("Session incoming requests", () => {
   function publish(requestId: number): Uint8Array {
-    return encodeFrame(ControlMessageType.Publish, (w) => {
-      w.writeVi64(requestId);
-      w.writeVi64(0);
+    return encodePublish({
+      requestId,
+      track: { namespace: [], name: bytes("t") },
+      trackAlias: 0,
+      parameters: {},
+      trackProperties: [],
     });
   }
 
@@ -2501,5 +2520,473 @@ describe("Session subscribe with fill", () => {
     expect((await sub.readable.getReader().read()).value).toMatchObject({
       payload: bytes("x"),
     });
+  });
+});
+
+describe("Session namespace discovery", () => {
+  const ok = () => encodeRequestOk({ parameters: {}, trackProperties: [] });
+
+  async function acceptNamespaceRequest(
+    server: FakeServer,
+    type: number,
+  ): Promise<{ request: ServerRequest; msg: NamespaceRequest }> {
+    const request = await server.acceptRequest();
+    const body = await request.expect(type);
+    const msg =
+      type === ControlMessageType.SubscribeNamespace
+        ? parseSubscribeNamespace(body)
+        : parseSubscribeTracks(body);
+    return { request, msg };
+  }
+
+  async function subscribeNamespace(
+    session: Session,
+    server: FakeServer,
+    options: Parameters<Session["subscribeNamespace"]>[1] = {},
+  ) {
+    const pending = session.subscribeNamespace(["ns"], options);
+    const { request, msg } = await acceptNamespaceRequest(
+      server,
+      ControlMessageType.SubscribeNamespace,
+    );
+    request.send(ok());
+    return { ns: await pending, request, msg };
+  }
+
+  async function subscribeTracks(
+    session: Session,
+    server: FakeServer,
+    options: SubscribeOptions = {},
+  ) {
+    const pending = session.subscribeTracks(["ns"], options);
+    const { request, msg } = await acceptNamespaceRequest(
+      server,
+      ControlMessageType.SubscribeTracks,
+    );
+    request.send(ok());
+    return { tracks: await pending, request, msg };
+  }
+
+  function publish(m: Partial<Publish> = {}): Uint8Array {
+    return encodePublish({
+      requestId: 1,
+      track: { namespace: [bytes("ns"), bytes("a")], name: bytes("t") },
+      trackAlias: 7,
+      parameters: { subscribeTracksId: 0 },
+      trackProperties: [],
+      ...m,
+    });
+  }
+
+  function publishedTrack(e: unknown): PublishedTrack {
+    expect((e as TrackEvent).type).toBe("published");
+    return (e as Extract<TrackEvent, { type: "published" }>).track;
+  }
+
+  function added(...suffix: string[]): NamespaceEvent {
+    return {
+      type: "added",
+      trackNamespace: [bytes("ns"), ...suffix.map(bytes)],
+      suffix: suffix.map(bytes),
+    };
+  }
+
+  function removed(...suffix: string[]): NamespaceEvent {
+    return { ...added(...suffix), type: "removed" };
+  }
+
+  it("sends SUBSCRIBE_NAMESPACE and yields NAMESPACE and NAMESPACE_DONE", async () => {
+    const { session, server } = await connect();
+    await subscribe(session, server);
+    const pending = session.subscribeNamespace(["ns"]);
+    const { request, msg } = await acceptNamespaceRequest(
+      server,
+      ControlMessageType.SubscribeNamespace,
+    );
+    expect(msg).toEqual({
+      requestId: 2,
+      prefix: [bytes("ns")],
+      parameters: {},
+    });
+    request.send(
+      encodeRequestOk({ parameters: { expires: 500 }, trackProperties: [] }),
+    );
+    const ns = await pending;
+    expect(ns.trackNamespacePrefix).toEqual([bytes("ns")]);
+    expect(ns.expires).toBe(500);
+
+    request.send(encodeNamespace({ suffix: [bytes("a")], parameters: {} }));
+    request.send(encodeNamespace({ suffix: [bytes("a")], parameters: {} }));
+    request.send(
+      encodeNamespace({ suffix: [bytes("b"), bytes("c")], parameters: {} }),
+    );
+    request.send(encodeNamespaceDone([bytes("a")]));
+    request.send(encodeNamespace({ suffix: [], parameters: {} }));
+    const it = ns[Symbol.asyncIterator]();
+    expect((await it.next()).value).toEqual(added("a"));
+    expect((await it.next()).value).toEqual(added("b", "c"));
+    expect((await it.next()).value).toEqual(removed("a"));
+    expect((await it.next()).value).toEqual(added());
+  });
+
+  it("removes all namespaces and ends when the publisher sends FIN", async () => {
+    const { session, server } = await connect();
+    const { ns, request } = await subscribeNamespace(session, server);
+    request.send(encodeNamespace({ suffix: [bytes("a")], parameters: {} }));
+    request.send(encodeNamespace({ suffix: [bytes("b")], parameters: {} }));
+    request.fin();
+    const events: NamespaceEvent[] = [];
+    for await (const e of ns) {
+      events.push(e);
+    }
+    expect(events).toEqual([
+      added("a"),
+      added("b"),
+      removed("a"),
+      removed("b"),
+    ]);
+    await expect(ns.done).resolves.toBeUndefined();
+    await request.bidi.finished;
+  });
+
+  it("removes all namespaces and fails when the publisher resets", async () => {
+    const { session, server } = await connect();
+    const { ns, request } = await subscribeNamespace(session, server);
+    request.send(encodeNamespace({ suffix: [bytes("a")], parameters: {} }));
+    const it = ns[Symbol.asyncIterator]();
+    expect((await it.next()).value).toEqual(added("a"));
+    request.reset();
+    expect((await it.next()).value).toEqual(removed("a"));
+    await expect(it.next()).rejects.toThrow("was reset");
+    await expect(ns.done).rejects.toThrow("was reset");
+    expect(server.transport.closeInfo).toBeUndefined();
+  });
+
+  it("rejects with SubscribeError on REQUEST_ERROR", async () => {
+    const { session, server } = await connect();
+    const pending = session.subscribeNamespace([]);
+    const { request, msg } = await acceptNamespaceRequest(
+      server,
+      ControlMessageType.SubscribeNamespace,
+    );
+    expect(msg.prefix).toEqual([]);
+    request.send(
+      encodeRequestError({
+        errorCode: RequestErrorCode.Unauthorized,
+        retryInterval: 0,
+        reason: "no",
+        details: [],
+      }),
+    );
+    const err: unknown = await pending.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SubscribeError);
+    expect(err).toMatchObject({ code: RequestErrorCode.Unauthorized });
+    request.fin();
+    await request.bidi.finished;
+  });
+
+  it("fails when the publisher sends FIN before responding", async () => {
+    const { session, server } = await connect();
+    const pending = session.subscribeNamespace(["ns"]);
+    const { request } = await acceptNamespaceRequest(
+      server,
+      ControlMessageType.SubscribeNamespace,
+    );
+    request.fin();
+    await expect(pending).rejects.toThrow("before responding");
+  });
+
+  it("closes with UNEXPECTED_MESSAGE on NAMESPACE before REQUEST_OK", async () => {
+    const { session, server } = await connect();
+    session.subscribeNamespace(["ns"]).catch(() => {});
+    const { request } = await acceptNamespaceRequest(
+      server,
+      ControlMessageType.SubscribeNamespace,
+    );
+    request.send(encodeNamespace({ suffix: [bytes("a")], parameters: {} }));
+    await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+  });
+
+  it("closes with UNEXPECTED_MESSAGE on NAMESPACE_DONE before NAMESPACE", async () => {
+    const { session, server } = await connect();
+    const { request } = await subscribeNamespace(session, server);
+    request.send(encodeNamespace({ suffix: [bytes("a")], parameters: {} }));
+    request.send(encodeNamespaceDone([bytes("b")]));
+    await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+  });
+
+  it("closes with UNEXPECTED_MESSAGE on PUBLISH_SKIPPED", async () => {
+    const { session, server } = await connect();
+    const { request } = await subscribeNamespace(session, server);
+    request.send(encodePublishSkipped({ namespace: [], name: bytes("t") }));
+    await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+  });
+
+  it("closes with INVALID_TRACK_NAMESPACE when prefix and suffix exceed 32 fields", async () => {
+    const { session, server } = await connect();
+    const { request } = await subscribeNamespace(session, server);
+    request.send(
+      encodeNamespace({
+        suffix: Array.from({ length: 32 }, () => bytes("a")),
+        parameters: {},
+      }),
+    );
+    await expectClosedWith(session, SessionErrorCode.InvalidTrackNamespace);
+  });
+
+  it("closes with FIELD_LENGTH_EXCEEDED when the namespace exceeds 4096 bytes", async () => {
+    const { session, server } = await connect();
+    const { request } = await subscribeNamespace(session, server);
+    request.send(
+      encodeNamespace({ suffix: [new Uint8Array(4095)], parameters: {} }),
+    );
+    await expectClosedWith(session, SessionErrorCode.FieldLengthExceeded);
+  });
+
+  it("rejects an invalid prefix without sending a request", async () => {
+    const { session, server } = await connect();
+    await expect(
+      session.subscribeNamespace(["a", new Uint8Array()]),
+    ).rejects.toThrow("empty track namespace field");
+    await expect(
+      session.subscribeTracks(Array.from({ length: 33 }, () => "a")),
+    ).rejects.toThrow("33 fields");
+    expect(server.transport.clientBidiStreams).toBe(0);
+  });
+
+  it("unsubscribe cancels the request stream", async () => {
+    const { session, server } = await connect();
+    const { ns, request } = await subscribeNamespace(session, server);
+    request.send(encodeNamespace({ suffix: [bytes("a")], parameters: {} }));
+    await ns.unsubscribe();
+    expect(streamErrorCode(await request.bidi.aborted)).toBe(
+      StreamErrorCode.Cancelled,
+    );
+    expect(streamErrorCode(await request.bidi.stopSending)).toBe(
+      StreamErrorCode.Cancelled,
+    );
+    expect(await ns[Symbol.asyncIterator]().next()).toEqual({
+      value: undefined,
+      done: true,
+    });
+  });
+
+  it("unsubscribes when the iteration stops", async () => {
+    const { session, server } = await connect();
+    const { ns, request } = await subscribeNamespace(session, server);
+    request.send(encodeNamespace({ suffix: [bytes("a")], parameters: {} }));
+    for await (const e of ns) {
+      expect(e).toEqual(added("a"));
+      break;
+    }
+    await request.bidi.aborted;
+    await expect(ns.done).resolves.toBeUndefined();
+  });
+
+  it("stops reading while events are not consumed", async () => {
+    const { session, server } = await connect();
+    const { ns, request } = await subscribeNamespace(session, server);
+    for (let i = 0; i < 20; i++) {
+      request.send(
+        encodeNamespace({ suffix: [bytes(`${i}`)], parameters: {} }),
+      );
+    }
+    request.send(encodeNamespaceDone([bytes("x")]));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(server.transport.closeInfo).toBeUndefined();
+    const it = ns[Symbol.asyncIterator]();
+    for (let i = 0; i < 20; i++) {
+      expect((await it.next()).value).toEqual(added(`${i}`));
+    }
+    await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+  });
+
+  it("rejects a pending request when its signal aborts", async () => {
+    const { session, server } = await connect();
+    const ac = new AbortController();
+    const pending = session.subscribeNamespace(["ns"], { signal: ac.signal });
+    const { request } = await acceptNamespaceRequest(
+      server,
+      ControlMessageType.SubscribeNamespace,
+    );
+    ac.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    await request.bidi.aborted;
+  });
+
+  it("calls ongoaway on GOAWAY on its request stream", async () => {
+    const ongoaway = vi.fn();
+    const { session, server } = await connect();
+    const { request } = await subscribeNamespace(session, server, {
+      ongoaway,
+    });
+    request.send(encodeGoAway({ newSessionUri: "", timeout: 3 }));
+    await vi.waitFor(() => expect(ongoaway).toHaveBeenCalledWith("", 3));
+  });
+
+  it("fails namespace requests when the session closes", async () => {
+    const { session, server } = await connect();
+    const { ns, request } = await subscribeNamespace(session, server);
+    request.send(encodeNamespace({ suffix: [bytes("a")], parameters: {} }));
+    const it = ns[Symbol.asyncIterator]();
+    await it.next();
+    const pending = session.subscribeTracks(["ns"]);
+    await server.acceptRequest();
+    session.close();
+    expect((await it.next()).value).toEqual(removed("a"));
+    await expect(it.next()).rejects.toBeInstanceOf(SessionClosedError);
+    await expect(ns.done).rejects.toBeInstanceOf(SessionClosedError);
+    await expect(pending).rejects.toBeInstanceOf(SessionClosedError);
+  });
+
+  it("sends SUBSCRIBE_TRACKS with subscription parameters", async () => {
+    const { session, server } = await connect();
+    const { tracks, msg } = await subscribeTracks(session, server, {
+      priority: 3,
+      groupOrder: GroupOrder.Descending,
+      filter: { type: "next-object" },
+    });
+    expect(msg).toEqual({
+      requestId: 0,
+      prefix: [bytes("ns")],
+      parameters: {
+        subscriberPriority: 3,
+        groupOrder: 2,
+        locationFilter: { type: LocationFilterType.NextObject },
+      },
+    });
+    expect(tracks.trackNamespacePrefix).toEqual([bytes("ns")]);
+  });
+
+  it("offers a PUBLISH for SUBSCRIBE_TRACKS and accepts it", async () => {
+    const { session, server } = await connect();
+    const { tracks } = await subscribeTracks(session, server);
+    const publisher = server.openRequest();
+    publisher.send(
+      publish({
+        trackProperties: [
+          { type: TrackPropertyType.DefaultPublisherPriority, value: 9 },
+        ],
+      }),
+    );
+    const s = server.openStream();
+    s.push(subgroupHeader());
+    s.push(subgroupObjects(0, [bytes("x")]));
+    s.close();
+
+    const it = tracks[Symbol.asyncIterator]();
+    const track = publishedTrack((await it.next()).value);
+    expect(track).toMatchObject({
+      trackNamespace: [bytes("ns"), bytes("a")],
+      trackName: bytes("t"),
+      trackAlias: 7,
+    });
+    const sub = track.accept();
+    expect(() => track.accept()).toThrow("already answered");
+    expect(
+      parseRequestOk(await publisher.expect(ControlMessageType.RequestOk)),
+    ).toEqual({ parameters: {}, trackProperties: [] });
+    const reader = sub.readable.getReader();
+    expect((await reader.read()).value).toMatchObject({
+      groupId: 5,
+      objectId: 0,
+      publisherPriority: 9,
+      payload: bytes("x"),
+    });
+
+    publisher.send(
+      encodePublishDone({
+        statusCode: PublishDoneCode.TrackEnded,
+        streamCount: 1,
+        reason: "",
+      }),
+    );
+    await expect(sub.done).resolves.toMatchObject({ streamCount: 1 });
+  });
+
+  it("rejects a PUBLISH with UNINTERESTED", async () => {
+    const { session, server } = await connect();
+    const { tracks } = await subscribeTracks(session, server);
+    const publisher = server.openRequest();
+    publisher.send(publish());
+    publishedTrack(
+      (await tracks[Symbol.asyncIterator]().next()).value,
+    ).reject();
+    expect(
+      parseRequestError(
+        await publisher.expect(ControlMessageType.RequestError),
+      ),
+    ).toMatchObject({ errorCode: RequestErrorCode.Uninterested });
+    await publisher.bidi.finished;
+    expect(streamErrorCode(await publisher.bidi.stopSending)).toBe(
+      StreamErrorCode.Cancelled,
+    );
+  });
+
+  it("yields PUBLISH_SKIPPED with the full track name", async () => {
+    const { session, server } = await connect();
+    const { tracks, request } = await subscribeTracks(session, server);
+    request.send(
+      encodePublishSkipped({ namespace: [bytes("a")], name: bytes("t") }),
+    );
+    expect((await tracks[Symbol.asyncIterator]().next()).value).toEqual({
+      type: "skipped",
+      trackNamespace: [bytes("ns"), bytes("a")],
+      trackName: bytes("t"),
+    });
+  });
+
+  it("rejects a PUBLISH for an unknown or ended SUBSCRIBE_TRACKS", async () => {
+    const { session, server } = await connect();
+    const { ns } = await subscribeNamespace(session, server);
+    for (const [requestId, id] of [
+      [1, 0],
+      [3, 2],
+    ]) {
+      const publisher = server.openRequest();
+      publisher.send(
+        publish({
+          requestId,
+          trackAlias: requestId,
+          parameters: { subscribeTracksId: id },
+        }),
+      );
+      expect(
+        parseRequestError(
+          await publisher.expect(ControlMessageType.RequestError),
+        ),
+      ).toMatchObject({ errorCode: RequestErrorCode.Uninterested });
+    }
+    await ns.unsubscribe();
+  });
+
+  it("rejects buffered PUBLISHes when SUBSCRIBE_TRACKS is cancelled", async () => {
+    const logger = recordingLogger();
+    const { session, server } = await connect({ logger });
+    const { tracks, request } = await subscribeTracks(session, server);
+    const publisher = server.openRequest();
+    publisher.send(publish());
+    await vi.waitFor(() =>
+      expect(logger.lines.some((l) => l.startsWith("received PUBLISH 1"))).toBe(
+        true,
+      ),
+    );
+    await tracks.unsubscribe();
+    await request.bidi.aborted;
+    expect(
+      parseRequestError(
+        await publisher.expect(ControlMessageType.RequestError),
+      ),
+    ).toMatchObject({ errorCode: RequestErrorCode.Uninterested });
+    await publisher.bidi.stopSending;
+  });
+
+  it("closes with PROTOCOL_VIOLATION on GOAWAY on a PUBLISH stream", async () => {
+    const { session, server } = await connect();
+    await subscribeTracks(session, server);
+    const publisher = server.openRequest();
+    publisher.send(publish());
+    publisher.send(encodeGoAway({ newSessionUri: "", timeout: 0 }));
+    await expectClosedWith(session, SessionErrorCode.ProtocolViolation);
   });
 });

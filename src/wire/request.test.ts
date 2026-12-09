@@ -11,6 +11,7 @@ import { writeMessageParameters } from "./parameters";
 import {
   ErrorDetailType,
   RequestErrorCode,
+  encodePublish,
   encodePublishDone,
   encodePublishStateNotify,
   encodeRedirect,
@@ -21,6 +22,7 @@ import {
   encodeSubscribeOk,
   encodeTrackStatus,
   encodeTrackStatusOk,
+  parsePublish,
   parsePublishDone,
   parsePublishStateNotify,
   parseRequestError,
@@ -32,7 +34,7 @@ import {
   parseTrackStatus,
   parseTrackStatusOk,
 } from "./request";
-import type { RequestUpdate, Subscribe } from "./request";
+import type { Publish, RequestUpdate, Subscribe } from "./request";
 import { expectCode, hex } from "./test_util";
 
 // Returns the body of an encoded message after checking its type.
@@ -450,5 +452,52 @@ describe("request messages", () => {
     expect(
       [...REQUEST_MESSAGE_TYPES].sort((a, b) => Number(a) - Number(b)),
     ).toEqual([0x3, 0x6, 0xd, 0x16, 0x1d, 0x50, 0x51]);
+  });
+});
+
+describe("PUBLISH", () => {
+  it("encodes the wire format", () => {
+    expect(
+      encodePublish({
+        requestId: 1,
+        track: { namespace: [text("a")], name: text("b") },
+        trackAlias: 4,
+        parameters: { subscribeTracksId: 2 },
+        trackProperties: [],
+      }),
+    ).toEqual(hex("1d 0a 01 01 01 61 01 62 04 01 36 02"));
+  });
+
+  it("round trips", () => {
+    const m: Publish = {
+      requestId: 3,
+      track: { namespace: [text("x")], name: text("y") },
+      trackAlias: 2n ** 63n,
+      parameters: {
+        expires: 5,
+        largestObject: { group: 7, object: 0 },
+        groupOrder: 1,
+        subgroupFilter: new Uint8Array([1]),
+        subscribeTracksId: 0,
+      },
+      trackProperties: [{ type: 0x3, value: new Uint8Array([4]) }],
+    };
+    expect(
+      parsePublish(body(encodePublish(m), ControlMessageType.Publish)),
+    ).toEqual(m);
+  });
+
+  it("rejects parameters not allowed in PUBLISH", () => {
+    const bytes = encodePublish({
+      requestId: 1,
+      track: { namespace: [], name: text("t") },
+      trackAlias: 0,
+      parameters: { newGroupRequest: 1 },
+      trackProperties: [],
+    });
+    expectCode(
+      () => parsePublish(body(bytes, ControlMessageType.Publish)),
+      SessionErrorCode.InvalidParameter,
+    );
   });
 });

@@ -399,3 +399,53 @@ export function parseTrackStatusOk(body: Uint8Array): TrackStatusOk {
     trackProperties: readKeyValuePairs(r),
   }));
 }
+
+// PUBLISH (§9.8).
+export interface Publish {
+  requestId: varint;
+  track: FullTrackName;
+  trackAlias: varint;
+  parameters: MessageParameters;
+  trackProperties: KeyValuePair[];
+}
+
+// The §9.8 list plus the SUBSCRIBE_TRACKS parameters a resulting PUBLISH
+// carries (§3.6.2).
+const PUBLISH_PARAMETERS: ReadonlySet<ParameterType> = new Set([
+  ParameterType.ObjectDeliveryTimeout,
+  ParameterType.AuthorizationToken,
+  ParameterType.SubgroupDeliveryTimeout,
+  ParameterType.Expires,
+  ParameterType.LargestObject,
+  ParameterType.Paused,
+  ParameterType.SubscriberPriority,
+  ParameterType.LocationFilter,
+  ParameterType.GroupOrder,
+  ParameterType.FillParameters,
+  ParameterType.SubgroupFilter,
+  ParameterType.ObjectIdFilter,
+  ParameterType.PriorityFilter,
+  ParameterType.ObjectPropertyFilter,
+  ParameterType.IncludeProperties,
+  ParameterType.SubscribeTracksId,
+]);
+
+export function encodePublish(m: Publish): Uint8Array {
+  return encodeControlMessage(ControlMessageType.Publish, (w) => {
+    w.writeVi64(m.requestId);
+    writeFullTrackName(w, m.track);
+    w.writeVi64(m.trackAlias);
+    writeMessageParameters(w, m.parameters);
+    writeKeyValuePairs(w, m.trackProperties);
+  });
+}
+
+export function parsePublish(body: Uint8Array): Publish {
+  return parseBody(body, (r) => ({
+    requestId: r.readVi64(),
+    track: readFullTrackName(r),
+    trackAlias: r.readVi64(),
+    parameters: readMessageParameters(r, PUBLISH_PARAMETERS),
+    trackProperties: readKeyValuePairs(r),
+  }));
+}
