@@ -4,8 +4,8 @@ TypeScript client for Media over QUIC Transport (MoQT) over WebTransport.
 
 - Targets [draft-ietf-moq-transport-23](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-23).
   Session setup, the control streams, GOAWAY, SUBSCRIBE on request streams,
-  subgroup streams and object datagrams follow draft-23. FETCH is not
-  supported, fetch streams are cancelled.
+  subgroup streams, object datagrams, FETCH on request streams, fetch
+  streams and subscription fill streams follow draft-23.
 - Subscriber only: the library subscribes to tracks and receives objects. It
   does not announce or publish tracks.
 - Requests the server initiates (for example `PUBLISH`) are rejected with
@@ -104,6 +104,10 @@ await session.closed;
     (adds `endGroup`) or `absolute-range` (adds `endGroup`, `endObject`).
     Without a filter the publisher sends all objects.
   - `paused`: starts the subscription paused.
+  - `fill`: requests past objects on a fill fetch stream. Options, all
+    optional: `filter` (defaults to the subscription's filter), `priority`,
+    `groupOrder` and `fillTimeout`. The fill fetch is exposed as
+    `Subscription.fill` and is cancelled on unsubscribe.
   - `signal`: aborting rejects a pending subscribe or unsubscribes.
   - `ongoaway(newSessionUri, timeout)`: called on `GOAWAY` on the request
     stream.
@@ -137,17 +141,39 @@ await session.closed;
   `unsubscribe()` was called before `PUBLISH_DONE`. After `PUBLISH_DONE` it
   waits up to 5 seconds for late data streams. It rejects if the publisher resets the request stream or the
   session ends first.
+- `session.fetch(trackNamespace, trackName, options?)` sends `FETCH` on a new
+  request stream, resolves with a `Fetch` after `FETCH_OK` and rejects with a
+  `FetchError` (same fields as `SubscribeError`) on `REQUEST_ERROR`. Options,
+  all optional:
+  - `start`: first location of the range, defaults to `{ group: 0, object: 0 }`.
+  - `end`: last location (`{ group, object? }`), the whole group if `object`
+    is unset, defaults to the largest object.
+  - `priority`: subscriber priority 0 to 255, the publisher uses 128 if unset.
+  - `groupOrder`: `GroupOrder.Ascending` or `Descending`, default
+    `GroupOrder.Ascending`.
+  - `fillTimeout`: milliseconds a relay waits for unavailable objects.
+  - `signal`: aborting rejects a pending fetch or cancels an active one.
+  - `ongoaway(newSessionUri, timeout)`: called on `GOAWAY` on the request
+    stream.
+- `Fetch` exposes `trackNamespace`, `trackName`, `expires`, `largestObject`
+  and `trackProperties`. It is a `ReadableStream` of records (`Fetch.readable`)
+  and an async iterable of the same records, in stream order. A record is an
+  object, a gap (`GapStatus.DoesNotExist`, `Unknown`, `TimedOut` or `Gone`)
+  or an `end-of-group` or `end-of-track` marker. Cancelling the readable or
+  leaving iteration early cancels the fetch, `Fetch.cancel()` does the same
+  and resolves once `Fetch.done` settles.
 - `session.close(code?, reason?)` closes the session, `code` defaults to
   `SessionErrorCode.NoError`. `session.closed` resolves with the close `code`
   and `reason` when either side closes the session, and rejects with a
   `SessionClosedError` if it fails locally (for example on a protocol
-  violation by the peer) or the transport is lost. Open subscriptions fail
-  with a `SessionClosedError` in both cases.
+  violation by the peer) or the transport is lost. Open subscriptions and
+  fetches fail with a `SessionClosedError` in both cases.
 - Protocol violations by the peer are `ProtocolError`s. A `WireError` is a
   `ProtocolError` that carries the `SessionErrorCode` the session closes
   with.
 - Aborting the `signal` passed to `connect` closes the session, aborting the
-  `signal` passed to `subscribe` unsubscribes.
+  `signal` passed to `subscribe` unsubscribes, aborting the `signal` passed to
+  `fetch` cancels the fetch.
 - Logging is disabled unless a `logger` with `debug`, `info`, `warn` and
   `error` methods is passed. Strings received from the peer are escaped and
   truncated before they are logged.

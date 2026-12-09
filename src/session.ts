@@ -1,12 +1,15 @@
 import { TruncatedError } from "./wire/buffer";
 import { ControlStreamReader } from "./control_stream";
 import {
+  FetchError,
   MoqError,
   ProtocolError,
   RequestUpdateError,
   SessionClosedError,
   SubscribeError,
 } from "./errors";
+import { TrackFetch, fetchRange } from "./fetch";
+import type { Fetch, FetchContext, FetchOptions, FillOptions } from "./fetch";
 import { noopLogger, sanitize } from "./logger";
 import type { Logger } from "./logger";
 import { RequestStream } from "./request_stream";
@@ -26,6 +29,7 @@ import type {
   SubscriptionContext,
   UpdateOptions,
 } from "./subscription";
+import { MAX_VI64, normalize } from "./wire/vi64";
 import type { varint } from "./wire/vi64";
 import {
   ControlMessageType,
@@ -36,6 +40,7 @@ import {
 } from "./wire/control";
 import type { SetupOptions } from "./wire/control";
 import { SessionErrorCode, WireError } from "./wire/errors";
+import { encodeFetch, parseFetchOk, readFetchHeader } from "./wire/fetch";
 import { DEFAULT_MAX_CONTROL_MESSAGE_SIZE } from "./wire/framing";
 import type { ControlMessageFrame } from "./wire/framing";
 import { isOddType } from "./wire/key_value";
@@ -46,7 +51,7 @@ import {
   LocationFilterType,
 } from "./wire/parameters";
 import type { LocationFilter, MessageParameters } from "./wire/parameters";
-import type { FullTrackName } from "./wire/primitives";
+import type { FullTrackName, Location } from "./wire/primitives";
 import {
   RequestErrorCode,
   StreamErrorCode,
@@ -221,6 +226,9 @@ function subscribeParameters(options: SubscribeOptions): MessageParameters {
   if (options.paused) {
     params.paused = true;
   }
+  if (options.fill) {
+    params.fillParameters = fillParameters(options.fill);
+  }
   return params;
 }
 
@@ -236,6 +244,57 @@ function updateParameters(options: UpdateOptions): MessageParameters {
     params.locationFilter = { type: LocationFilterType.None };
   } else if (options.filter) {
     params.locationFilter = toLocationFilter(options.filter);
+  }
+  return params;
+}
+
+function fillParameters(f: FillOptions): MessageParameters {
+  const params: MessageParameters = {
+    groupOrder:
+      f.groupOrder === GroupOrder.Descending
+        ? WireGroupOrder.Descending
+        : WireGroupOrder.Ascending,
+  };
+  if (f.priority !== undefined) {
+    params.subscriberPriority = f.priority;
+  }
+  if (f.filter) {
+    params.locationFilter = toLocationFilter(f.filter);
+  }
+  if (f.fillTimeout !== undefined) {
+    params.fillTimeout = f.fillTimeout;
+  }
+  return params;
+}
+
+function fetchParameters(o: FetchOptions): MessageParameters {
+  const params: MessageParameters = {};
+  if (o.priority !== undefined) {
+    params.subscriberPriority = o.priority;
+  }
+  if (o.groupOrder === GroupOrder.Ascending) {
+    params.groupOrder = WireGroupOrder.Ascending;
+  } else if (o.groupOrder === GroupOrder.Descending) {
+    params.groupOrder = WireGroupOrder.Descending;
+  }
+  const start = o.start ?? { group: 0, object: 0 };
+  if (o.end?.object !== undefined) {
+    params.locationFilter = {
+      type: LocationFilterType.AbsoluteRange,
+      start,
+      end: { group: o.end.group, object: o.end.object },
+    };
+  } else if (o.end) {
+    params.locationFilter = {
+      type: LocationFilterType.AbsoluteStartGroupEnd,
+      start,
+      endGroup: o.end.group,
+    };
+  } else if (o.start) {
+    params.locationFilter = { type: LocationFilterType.AbsoluteStart, start };
+  }
+  if (o.fillTimeout !== undefined) {
+    params.fillTimeout = o.fillTimeout;
   }
   return params;
 }
@@ -285,6 +344,9 @@ export class Session {
   // Aliases whose subscriptions all ended, oldest first.
   private endedAliases = new Set<varint>();
   private subscriptionContext: SubscriptionContext;
+  // Fetches and subscription fills by Request ID.
+  private fetches = new Map<varint, TrackFetch>();
+  private fetchContext: FetchContext;
   private closeError?: SessionClosedError;
   private resolveClosed!: (info: SessionCloseInfo) => void;
   private rejectClosed!: (err: unknown) => void;
@@ -316,6 +378,14 @@ export class Session {
       remove: (sub) => this.removeSubscription(sub),
       maxRequestUpdates: () => this.serverSetup?.maxRequestUpdates ?? 0,
       encodeUpdate: (sub, options) => this.encodeUpdate(sub, options),
+    };
+    this.fetchContext = {
+      logger: this.logger,
+      remove: (f) => {
+        if (this.fetches.get(f.requestId) === f) {
+          this.fetches.delete(f.requestId);
+        }
+      },
     };
 
     conn.closed.then(
@@ -470,6 +540,9 @@ export class Session {
       throw closeError;
     }
     this.subscriptions.add(sub);
+    if (options.fill) {
+      this.startFill(sub, options);
+    }
     this.logger.debug(
       `subscribing to ${formatTrack(track)} with request ${requestId}`,
     );
@@ -501,6 +574,86 @@ export class Session {
     }
     await sub.ready;
     return sub;
+  }
+
+  // Fetches past objects of a track (§3.2). Strings are encoded as UTF-8.
+  // Resolves after FETCH_OK, rejects with FetchError on REQUEST_ERROR.
+  async fetch(
+    trackNamespace: (string | Uint8Array)[],
+    trackName: string | Uint8Array,
+    options: FetchOptions = {},
+  ): Promise<Fetch> {
+    if (this.closeError) {
+      throw this.closeError;
+    }
+    options.signal?.throwIfAborted();
+    if (this.receivedGoAway) {
+      throw new MoqError("session is going away");
+    }
+    const track: FullTrackName = {
+      namespace: trackNamespace.map(toBytes),
+      name: toBytes(trackName),
+    };
+    const requestId = this.nextRequestId;
+    const message = encodeFetch(
+      { requestId, track, parameters: fetchParameters(options) },
+      this.peerMaxControlMessageSize,
+    );
+    this.nextRequestId += 2;
+
+    let stream: BidirectionalStream;
+    try {
+      stream = await this.conn.createBidirectionalStream();
+    } catch (err) {
+      throw (this.closeError as SessionClosedError | undefined) ?? err;
+    }
+    const request = new RequestStream(stream);
+    const f = new TrackFetch(
+      requestId,
+      track.namespace,
+      track.name,
+      request,
+      options.groupOrder,
+      this.fetchContext,
+    );
+    // The session may have closed while the stream was opened.
+    const closeError = this.closeError as SessionClosedError | undefined;
+    if (closeError) {
+      request.cancel(StreamErrorCode.SessionClosed);
+      throw closeError;
+    }
+    this.fetches.set(requestId, f);
+    this.logger.debug(
+      `fetching from ${formatTrack(track)} with request ${requestId}`,
+    );
+    request
+      .write(message)
+      .catch((err) =>
+        this.afterTransportEvents(() =>
+          f.fail(
+            this.closeError ??
+              new MoqError("failed to send FETCH", { cause: err }),
+          ),
+        ),
+      );
+    this.runFetch(f, options).catch((err) =>
+      this.afterTransportEvents(() => this.fail(err)),
+    );
+
+    const signal = options.signal;
+    if (signal) {
+      const onAbort = () => f.abort(abortReason(signal));
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+        f.done
+          .catch(() => {})
+          .finally(() => signal.removeEventListener("abort", onAbort));
+      }
+    }
+    await f.ready;
+    return f;
   }
 
   // Message size limit from the server's SETUP.
@@ -670,6 +823,130 @@ export class Session {
     }
   }
 
+  // Reads the responses on a FETCH request stream (§6.4.2, §9.3, §9.4).
+  private async runFetch(f: TrackFetch, options: FetchOptions) {
+    const request = f.request!;
+    let responded = false;
+    let receivedGoAway = false;
+    for (;;) {
+      let frame: ControlMessageFrame | null;
+      try {
+        frame = await request.read();
+      } catch (err) {
+        if (err instanceof WireError) {
+          throw err;
+        }
+        if (!request.cancelled) {
+          this.afterTransportEvents(() =>
+            f.fail(
+              this.closeError ??
+                new MoqError(`request ${f.requestId} was reset`, {
+                  cause: err,
+                }),
+            ),
+          );
+        }
+        return;
+      }
+      if (request.cancelled) {
+        return;
+      }
+      if (frame === null) {
+        if (!responded) {
+          f.fail(
+            new MoqError(
+              `publisher closed request ${f.requestId} before responding`,
+            ),
+          );
+        }
+        await request.finish();
+        return;
+      }
+      switch (frame.type) {
+        case ControlMessageType.GoAway: {
+          if (receivedGoAway) {
+            throw new WireError(
+              SessionErrorCode.UnexpectedMessage,
+              `received a second GOAWAY on request ${f.requestId}`,
+            );
+          }
+          receivedGoAway = true;
+          const m = parseGoAway(frame.body);
+          this.logger.info(
+            `received GOAWAY on request ${f.requestId} to ${sanitize(m.newSessionUri)} with timeout ${m.timeout} ms`,
+          );
+          try {
+            options.ongoaway?.(m.newSessionUri, m.timeout);
+          } catch (err) {
+            this.logger.error("ongoaway handler threw", err);
+          }
+          break;
+        }
+        case ControlMessageType.RequestOk: {
+          if (responded) {
+            throw unexpected(frame.type, `on request ${f.requestId}`);
+          }
+          responded = true;
+          const m = parseFetchOk(frame.body);
+          const end: Location | undefined = options.end && {
+            group: options.end.group,
+            object: options.end.object ?? normalize(MAX_VI64),
+          };
+          f.onFetchOk(m, options.start ?? { group: 0, object: 0 }, end);
+          this.logger.debug(`request ${f.requestId} fetch accepted`);
+          break;
+        }
+        case ControlMessageType.RequestError: {
+          if (responded) {
+            throw unexpected(frame.type, `on request ${f.requestId}`);
+          }
+          responded = true;
+          const err = new FetchError(parseRequestError(frame.body));
+          this.logger.info(`request ${f.requestId} failed: ${err.message}`);
+          f.fail(err);
+          break;
+        }
+        default:
+          throw unexpected(frame.type, `on request ${f.requestId}`);
+      }
+    }
+  }
+
+  // Registers the fill of a subscription with FILL_PARAMETERS (§3.4).
+  private startFill(sub: TrackSubscription, options: SubscribeOptions) {
+    const fill = new TrackFetch(
+      sub.requestId,
+      sub.trackNamespace,
+      sub.trackName,
+      undefined,
+      options.fill!.groupOrder,
+      this.fetchContext,
+    );
+    sub.fill = fill;
+    this.fetches.set(sub.requestId, fill);
+    sub.ready.then(
+      () =>
+        fill.establish(
+          fetchRange(options.fill!.filter ?? options.filter, sub.largestObject),
+        ),
+      (err) => fill.fail(err),
+    );
+    sub.done.then(
+      () => {
+        if (sub.request.cancelled) {
+          fill.abort();
+        } else if (!fill.streamOpened) {
+          fill.fail(
+            new MoqError(
+              `subscription ${sub.requestId} ended before its fill stream opened`,
+            ),
+          );
+        }
+      },
+      (err) => fill.fail(err),
+    );
+  }
+
   // Associates an established subscription with its Track Alias (§3.1.3).
   private registerAlias(
     alias: varint,
@@ -784,6 +1061,9 @@ export class Session {
     for (const sub of [...this.subscriptions]) {
       sub.fail(err);
     }
+    for (const f of [...this.fetches.values()]) {
+      f.fail(err);
+    }
     for (const alias of [...this.aliasWaiters.keys()]) {
       this.wakeAliasWaiters(alias);
     }
@@ -838,8 +1118,7 @@ export class Session {
         return;
       }
       if (type === StreamType.FetchHeader) {
-        this.logger.debug("dropping unsupported fetch stream");
-        await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
+        await this.runFetchStream(reader);
         return;
       }
       await this.runSubgroupStream(reader, type);
@@ -918,6 +1197,25 @@ export class Session {
         sub.streamFinished();
       }
     }
+  }
+
+  // Delivers the objects of a fetch stream to its fetch (§11.4).
+  private async runFetchStream(reader: StreamReader) {
+    let requestId: varint;
+    try {
+      requestId = await reader.read(readFetchHeader);
+    } catch (err) {
+      await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
+      this.logger.debug("fetch stream ended inside its header", err);
+      return;
+    }
+    const f = this.fetches.get(requestId);
+    if (!f?.attach(reader)) {
+      this.logger.debug(`dropping fetch stream for request ${requestId}`);
+      await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
+      return;
+    }
+    await f.receive(reader);
   }
 
   private async runControlStream(cs: ControlStreamReader) {

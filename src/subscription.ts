@@ -1,5 +1,6 @@
 import { MoqError } from "./errors";
 import type { RequestUpdateError } from "./errors";
+import type { Fetch, FillOptions, TrackFetch } from "./fetch";
 import type { Logger } from "./logger";
 import type { RequestStream } from "./request_stream";
 import type { varint } from "./wire/vi64";
@@ -86,6 +87,8 @@ export interface SubscribeOptions {
   filter?: SubscribeFilter;
   // Starts the subscription paused.
   paused?: boolean;
+  // Requests past objects on a fill fetch stream (§3.4).
+  fill?: FillOptions;
   // Aborting rejects a pending subscribe or unsubscribes an active one.
   signal?: AbortSignal;
   // Called on GOAWAY on this request with the URI to re-subscribe at, empty
@@ -123,6 +126,9 @@ export interface Subscription {
   // update responses.
   readonly largestObject?: Location;
   readonly trackProperties: KeyValuePair[];
+  // Past objects requested with SubscribeOptions.fill. Ends without records
+  // if the fill range is empty.
+  readonly fill?: Fetch;
   // Objects of the track. Cancelling it unsubscribes.
   readonly readable: ReadableStream<MoqObject>;
   // Resolves when the subscription ends, rejects if it fails.
@@ -165,6 +171,7 @@ export class TrackSubscription implements Subscription {
   expires: varint = 0;
   largestObject?: Location;
   trackProperties: KeyValuePair[] = [];
+  fill?: TrackFetch;
   // DEFAULT_PUBLISHER_PRIORITY from SUBSCRIBE_OK.
   publisherPriority = DEFAULT_PUBLISHER_PRIORITY;
   private state: State = "pending";

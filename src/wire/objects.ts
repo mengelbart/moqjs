@@ -111,7 +111,7 @@ function readStatus(r: Reader): ObjectStatusCode {
 }
 
 // Reads Object Properties (§11.1.2).
-function readProperties(r: Reader): KeyValuePair[] {
+export function readProperties(r: Reader): KeyValuePair[] {
   const bytes = r.readLengthPrefixedBytes(
     MAX_OBJECT_PROPERTIES_LENGTH,
     "object properties",
@@ -126,7 +126,7 @@ function readProperties(r: Reader): KeyValuePair[] {
   }
 }
 
-function writeProperties(w: Writer, properties: KeyValuePair[]) {
+export function writeProperties(w: Writer, properties: KeyValuePair[]) {
   const inner = new Writer();
   writeKeyValuePairs(inner, properties);
   w.writeLengthPrefixedBytes(inner.finish());
