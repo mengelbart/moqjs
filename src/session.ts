@@ -1,5 +1,11 @@
 import { TruncatedError } from "./wire/buffer";
 import { ControlStreamReader } from "./control_stream";
+import { IncomingTrack, NamespaceRequest, TracksRequest } from "./discovery";
+import type {
+  DiscoveryContext,
+  NamespaceSubscription,
+  TracksSubscription,
+} from "./discovery";
 import {
   FetchError,
   MoqError,
@@ -46,6 +52,11 @@ import { encodeFetch, parseFetchOk, readFetchHeader } from "./wire/fetch";
 import { DEFAULT_MAX_CONTROL_MESSAGE_SIZE } from "./wire/framing";
 import type { ControlMessageFrame } from "./wire/framing";
 import { isOddType } from "./wire/key_value";
+import {
+  encodeSubscribeNamespace,
+  encodeSubscribeTracks,
+} from "./wire/namespace";
+import type { NamespaceRequest as NamespaceRequestMessage } from "./wire/namespace";
 import { parseDatagram, readSubgroupHeader } from "./wire/objects";
 import type { SubgroupHeader } from "./wire/objects";
 import {
@@ -53,7 +64,11 @@ import {
   LocationFilterType,
 } from "./wire/parameters";
 import type { LocationFilter, MessageParameters } from "./wire/parameters";
-import type { FullTrackName, Location } from "./wire/primitives";
+import type {
+  FullTrackName,
+  Location,
+  TrackNamespace,
+} from "./wire/primitives";
 import {
   RequestErrorCode,
   StreamErrorCode,
@@ -61,6 +76,7 @@ import {
   encodeRequestUpdate,
   encodeSubscribe,
   encodeTrackStatus,
+  parsePublish,
   parsePublishDone,
   parsePublishStateNotify,
   parseRequestError,
@@ -69,6 +85,7 @@ import {
   parseSubscribeOk,
   parseTrackStatusOk,
 } from "./wire/request";
+import type { Publish } from "./wire/request";
 import { StreamType, isSubgroupHeaderType } from "./wire/streams";
 import type {
   BidirectionalStream,
@@ -351,6 +368,9 @@ export class Session {
   // Fetches and subscription fills by Request ID.
   private fetches = new Map<varint, TrackFetch>();
   private fetchContext: FetchContext;
+  // Open SUBSCRIBE_NAMESPACE and SUBSCRIBE_TRACKS requests by Request ID.
+  private discoveries = new Map<varint, NamespaceRequest | TracksRequest>();
+  private discoveryContext: DiscoveryContext;
   private closeError?: SessionClosedError;
   private resolveClosed!: (info: SessionCloseInfo) => void;
   private rejectClosed!: (err: unknown) => void;
@@ -390,6 +410,12 @@ export class Session {
           this.fetches.delete(f.requestId);
         }
       },
+    };
+    this.discoveryContext = {
+      logger: this.logger,
+      closeError: () => this.closeError,
+      afterTransportEvents: (f) => this.afterTransportEvents(f),
+      remove: (req) => this.discoveries.delete(req.requestId),
     };
 
     conn.closed.then(
@@ -738,6 +764,107 @@ export class Session {
     });
   }
 
+  // Subscribes to the namespaces matching a Track Namespace Prefix with
+  // SUBSCRIBE_NAMESPACE (§4.2). Resolves after REQUEST_OK, rejects with
+  // SubscribeError on REQUEST_ERROR.
+  subscribeNamespace(
+    prefix: (string | Uint8Array)[],
+    options: Pick<SubscribeOptions, "signal" | "ongoaway"> = {},
+  ): Promise<NamespaceSubscription> {
+    return this.discover(prefix, options, NamespaceRequest, (m) =>
+      encodeSubscribeNamespace(m, this.peerMaxControlMessageSize),
+    );
+  }
+
+  // Asks the publisher to offer the tracks in namespaces matching a Track
+  // Namespace Prefix with SUBSCRIBE_TRACKS (§3.6). priority, groupOrder and
+  // filter are the initial parameters of the offered subscriptions. Resolves
+  // after REQUEST_OK, rejects with SubscribeError on REQUEST_ERROR.
+  subscribeTracks(
+    prefix: (string | Uint8Array)[],
+    options: SubscribeOptions = {},
+  ): Promise<TracksSubscription> {
+    return this.discover(prefix, options, TracksRequest, (m) =>
+      encodeSubscribeTracks(m, this.peerMaxControlMessageSize),
+    );
+  }
+
+  // Sends a SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS on a new request stream.
+  private async discover<R extends NamespaceRequest | TracksRequest>(
+    prefix: (string | Uint8Array)[],
+    options: SubscribeOptions,
+    Request: new (
+      requestId: varint,
+      prefix: TrackNamespace,
+      request: RequestStream,
+      ctx: DiscoveryContext,
+    ) => R,
+    encode: (m: NamespaceRequestMessage) => Uint8Array,
+  ): Promise<R> {
+    if (this.closeError) {
+      throw this.closeError;
+    }
+    options.signal?.throwIfAborted();
+    if (this.receivedGoAway) {
+      throw new MoqError("session is going away");
+    }
+    const ns = prefix.map(toBytes);
+    const requestId = this.nextRequestId;
+    const message = encode({
+      requestId,
+      prefix: ns,
+      parameters: subscribeParameters(options),
+    });
+    this.nextRequestId += 2;
+
+    let stream: BidirectionalStream;
+    try {
+      stream = await this.conn.createBidirectionalStream();
+    } catch (err) {
+      throw (this.closeError as SessionClosedError | undefined) ?? err;
+    }
+    const request = new RequestStream(stream);
+    const req = new Request(requestId, ns, request, this.discoveryContext);
+    // The session may have closed while the stream was opened.
+    const closeError = this.closeError as SessionClosedError | undefined;
+    if (closeError) {
+      request.cancel(StreamErrorCode.SessionClosed);
+      throw closeError;
+    }
+    this.discoveries.set(requestId, req);
+    this.logger.debug(
+      `sending request ${requestId} for namespace prefix ${formatTrack({ namespace: ns, name: new Uint8Array() })}`,
+    );
+    request
+      .write(message)
+      .catch((err) =>
+        this.afterTransportEvents(() =>
+          req.close(
+            this.closeError ??
+              new MoqError("failed to send request", { cause: err }),
+          ),
+        ),
+      );
+    req
+      .run(options.ongoaway)
+      .catch((err) => this.afterTransportEvents(() => this.fail(err)));
+
+    const signal = options.signal;
+    if (signal) {
+      const onAbort = () => req.cancel(abortReason(signal));
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+        req.done
+          .catch(() => {})
+          .finally(() => signal.removeEventListener("abort", onAbort));
+      }
+    }
+    await req.ready;
+    return req;
+  }
+
   // Message size limit from the server's SETUP.
   private get peerMaxControlMessageSize(): number {
     return Number(
@@ -768,9 +895,12 @@ export class Session {
     sub: TrackSubscription,
     track: FullTrackName,
     options: SubscribeOptions,
+    published = false,
   ) {
     const request = sub.request;
-    let phase: "response" | "established" | "done" = "response";
+    let phase: "response" | "established" | "done" = published
+      ? "established"
+      : "response";
     let receivedGoAway = false;
     for (;;) {
       let frame: ControlMessageFrame | null;
@@ -808,6 +938,12 @@ export class Session {
       }
       switch (frame.type) {
         case ControlMessageType.GoAway: {
+          if (published) {
+            throw new WireError(
+              SessionErrorCode.ProtocolViolation,
+              `received GOAWAY on PUBLISH request ${sub.requestId}`,
+            );
+          }
           if (receivedGoAway) {
             throw new WireError(
               SessionErrorCode.UnexpectedMessage,
@@ -1226,6 +1362,9 @@ export class Session {
     for (const f of [...this.fetches.values()]) {
       f.fail(err);
     }
+    for (const req of [...this.discoveries.values()]) {
+      req.close(err);
+    }
     for (const alias of [...this.aliasWaiters.keys()]) {
       this.wakeAliasWaiters(alias);
     }
@@ -1488,6 +1627,31 @@ export class Session {
       );
     }
     this.peerRequestIds.add(requestId);
+    if (frame.type === ControlMessageType.Publish) {
+      const m = parsePublish(frame.body);
+      const id = m.parameters.subscribeTracksId;
+      if (id !== undefined) {
+        const tracks = this.discoveries.get(id);
+        if (tracks instanceof TracksRequest) {
+          this.acceptPublish(request, m, tracks);
+          return;
+        }
+        this.logger.debug(
+          `rejecting PUBLISH ${requestId} for inactive request ${id}`,
+        );
+        await request.write(
+          encodeRequestError({
+            errorCode: RequestErrorCode.Uninterested,
+            retryInterval: 0,
+            reason: "uninterested",
+            details: [],
+          }),
+        );
+        await request.finish();
+        await request.discard();
+        return;
+      }
+    }
     this.logger.debug(
       `rejecting unsupported request ${requestId} of type ${frame.type}`,
     );
@@ -1501,6 +1665,32 @@ export class Session {
     );
     await request.finish();
     await request.discard();
+  }
+
+  // Offers a PUBLISH for a SUBSCRIBE_TRACKS to the application (§3.6).
+  private acceptPublish(
+    request: RequestStream,
+    m: Publish,
+    tracks: TracksRequest,
+  ) {
+    const sub = new TrackSubscription(
+      m.requestId,
+      m.track.namespace,
+      m.track.name,
+      request,
+      this.subscriptionContext,
+    );
+    sub.onSubscribeOk(m);
+    this.registerAlias(m.trackAlias, sub, m.track);
+    this.subscriptions.add(sub);
+    this.logger.debug(
+      `received PUBLISH ${m.requestId} for ${formatTrack(m.track)} with track alias ${m.trackAlias}`,
+    );
+    this.wakeAliasWaiters(m.trackAlias);
+    this.runSubscription(sub, m.track, {}, true).catch((err) =>
+      this.afterTransportEvents(() => this.fail(err)),
+    );
+    tracks.onPublish(new IncomingTrack(sub));
   }
 
   private async readDatagrams() {

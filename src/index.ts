@@ -20,6 +20,13 @@ export type {
   FetchedObject,
   FillOptions,
 } from "./fetch";
+export type {
+  NamespaceEvent,
+  NamespaceSubscription,
+  PublishedTrack,
+  TrackEvent,
+  TracksSubscription,
+} from "./discovery";
 export {
   FetchError,
   MoqError,
