@@ -121,3 +121,23 @@ export class SessionClosedError extends MoqError {
     this.reason = reason;
   }
 }
+
+// The subscriber rejected PUBLISH or PUBLISH_NAMESPACE with REQUEST_ERROR.
+// reason is the unsanitized peer text.
+export class PublishError extends MoqError {
+  readonly code: varint;
+  // Minimum time in milliseconds before retrying, plus one. 0 means do not retry.
+  readonly retryInterval: varint;
+  readonly reason: string;
+  // Where to retry, for code REDIRECT.
+  readonly redirect?: Redirect;
+
+  constructor(e: RequestError) {
+    super(`publish error ${e.errorCode}: ${sanitize(e.reason)}`);
+    this.name = "PublishError";
+    this.code = e.errorCode;
+    this.retryInterval = e.retryInterval;
+    this.reason = e.reason;
+    this.redirect = e.redirect;
+  }
+}

@@ -28,6 +28,11 @@ export class RequestStream {
     return this.closed;
   }
 
+  // Rejects when the peer sends STOP_SENDING or the stream fails.
+  get writeClosed(): Promise<undefined> {
+    return this.writer.closed;
+  }
+
   write(bytes: Uint8Array): Promise<void> {
     return this.writer.write(bytes);
   }

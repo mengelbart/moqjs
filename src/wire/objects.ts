@@ -14,7 +14,10 @@ export const DEFAULT_PUBLISHER_PRIORITY = 128;
 
 // Track Property types (§16.6).
 export const TrackPropertyType = {
+  ObjectDeliveryTimeout: 0x02,
+  SubgroupDeliveryTimeout: 0x06,
   DefaultPublisherPriority: 0x0e,
+  DefaultPublisherGroupOrder: 0x22,
 } as const;
 
 // Object Status values (§11.1.1).

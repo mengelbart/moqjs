@@ -21,9 +21,15 @@ export interface Transport {
   readonly closed: Promise<WebTransportCloseInfo>;
   readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStream>;
   readonly incomingUnidirectionalStreams: ReadableStream<ReceiveStream>;
-  readonly datagrams: { readonly readable: ReadableStream<Uint8Array> };
+  readonly datagrams: {
+    readonly readable: ReadableStream<Uint8Array>;
+    readonly writable: SendStream;
+  };
   createBidirectionalStream(): Promise<BidirectionalStream>;
-  createUnidirectionalStream(): Promise<SendStream>;
+  // Streams with a larger sendOrder are sent first, the default is 0.
+  createUnidirectionalStream(options?: {
+    sendOrder?: number;
+  }): Promise<SendStream>;
   close(closeInfo?: WebTransportCloseInfo): void;
 }
 
