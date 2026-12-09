@@ -1,6 +1,7 @@
 export { Session } from "./session";
 export type { ConnectOptions, SessionCloseInfo } from "./session";
 export { GroupOrder, ObjectStatus } from "./subscription";
+export type { TrackStatus, TrackStatusOptions } from "./track_status";
 export type {
   MoqObject,
   SubscribeFilter,
@@ -26,6 +27,7 @@ export {
   RequestUpdateError,
   SessionClosedError,
   SubscribeError,
+  TrackStatusError,
 } from "./errors";
 export type { Logger } from "./logger";
 export { SessionErrorCode, WireError } from "./wire/errors";

@@ -7,6 +7,7 @@ import {
   RequestUpdateError,
   SessionClosedError,
   SubscribeError,
+  TrackStatusError,
 } from "./errors";
 import { TrackFetch, fetchRange } from "./fetch";
 import type { Fetch, FetchContext, FetchOptions, FillOptions } from "./fetch";
@@ -30,6 +31,7 @@ import type {
   UpdateOptions,
 } from "./subscription";
 import { MAX_VI64, normalize } from "./wire/vi64";
+import type { TrackStatus, TrackStatusOptions } from "./track_status";
 import type { varint } from "./wire/vi64";
 import {
   ControlMessageType,
@@ -58,12 +60,14 @@ import {
   encodeRequestError,
   encodeRequestUpdate,
   encodeSubscribe,
+  encodeTrackStatus,
   parsePublishDone,
   parsePublishStateNotify,
   parseRequestError,
   parseRequestId,
   parseRequestOk,
   parseSubscribeOk,
+  parseTrackStatusOk,
 } from "./wire/request";
 import { StreamType, isSubgroupHeaderType } from "./wire/streams";
 import type {
@@ -656,6 +660,84 @@ export class Session {
     return f;
   }
 
+  // Queries the status of a track with TRACK_STATUS. Strings are encoded as
+  // UTF-8. Rejects with TrackStatusError on REQUEST_ERROR.
+  async trackStatus(
+    trackNamespace: (string | Uint8Array)[],
+    trackName: string | Uint8Array,
+    options: TrackStatusOptions = {},
+  ): Promise<TrackStatus> {
+    if (this.closeError) {
+      throw this.closeError;
+    }
+    const signal = options.signal;
+    signal?.throwIfAborted();
+    if (this.receivedGoAway) {
+      throw new MoqError("session is going away");
+    }
+    const track: FullTrackName = {
+      namespace: trackNamespace.map(toBytes),
+      name: toBytes(trackName),
+    };
+    const parameters: MessageParameters = {};
+    if (options.includeProperties !== undefined) {
+      parameters.includeProperties = options.includeProperties;
+    }
+    const requestId = this.nextRequestId;
+    const message = encodeTrackStatus(
+      { requestId, track, parameters },
+      this.peerMaxControlMessageSize,
+    );
+    this.nextRequestId += 2;
+
+    let stream: BidirectionalStream;
+    try {
+      stream = await this.conn.createBidirectionalStream();
+    } catch (err) {
+      throw (this.closeError as SessionClosedError | undefined) ?? err;
+    }
+    const request = new RequestStream(stream);
+    const closeError = this.closeError as SessionClosedError | undefined;
+    if (closeError) {
+      request.cancel(StreamErrorCode.SessionClosed);
+      throw closeError;
+    }
+    this.logger.debug(
+      `requesting status of ${formatTrack(track)} with request ${requestId}`,
+    );
+
+    return new Promise<TrackStatus>((resolve, reject) => {
+      const onAbort = () => {
+        request.cancel(StreamErrorCode.Cancelled);
+        reject(abortReason(signal!));
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const fail = (err: Error) =>
+        this.afterTransportEvents(() => reject(this.closeError ?? err));
+      request
+        .write(message)
+        .then(() => request.finish())
+        .catch((err) =>
+          fail(new MoqError("failed to send TRACK_STATUS", { cause: err })),
+        );
+      this.runTrackStatus(request, requestId, resolve, fail)
+        .catch((err) =>
+          this.afterTransportEvents(() => {
+            this.fail(err);
+            reject(
+              this.closeError ??
+                new MoqError(`request ${requestId} failed`, { cause: err }),
+            );
+          }),
+        )
+        .finally(() => signal?.removeEventListener("abort", onAbort));
+    });
+  }
+
   // Message size limit from the server's SETUP.
   private get peerMaxControlMessageSize(): number {
     return Number(
@@ -908,6 +990,86 @@ export class Session {
         }
         default:
           throw unexpected(frame.type, `on request ${f.requestId}`);
+      }
+    }
+  }
+
+  // Reads the response on a TRACK_STATUS request stream (§9.12). Throws a
+  // WireError on a protocol violation.
+  private async runTrackStatus(
+    request: RequestStream,
+    requestId: varint,
+    resolve: (s: TrackStatus) => void,
+    reject: (err: Error) => void,
+  ) {
+    let responded = false;
+    let receivedGoAway = false;
+    for (;;) {
+      let frame: ControlMessageFrame | null;
+      try {
+        frame = await request.read();
+      } catch (err) {
+        if (err instanceof WireError) {
+          throw err;
+        }
+        if (!request.cancelled && !responded) {
+          reject(
+            new MoqError(`request ${requestId} was reset`, { cause: err }),
+          );
+        }
+        return;
+      }
+      if (request.cancelled) {
+        return;
+      }
+      if (frame === null) {
+        if (!responded) {
+          reject(
+            new MoqError(
+              `publisher closed request ${requestId} before responding`,
+            ),
+          );
+        }
+        return;
+      }
+      if (responded) {
+        throw unexpected(frame.type, `on request ${requestId}`);
+      }
+      switch (frame.type) {
+        case ControlMessageType.GoAway: {
+          if (receivedGoAway) {
+            throw new WireError(
+              SessionErrorCode.UnexpectedMessage,
+              `received a second GOAWAY on request ${requestId}`,
+            );
+          }
+          receivedGoAway = true;
+          const m = parseGoAway(frame.body);
+          this.logger.info(
+            `received GOAWAY on request ${requestId} to ${sanitize(m.newSessionUri)} with timeout ${m.timeout} ms`,
+          );
+          break;
+        }
+        case ControlMessageType.RequestOk: {
+          responded = true;
+          const m = parseTrackStatusOk(frame.body);
+          this.logger.debug(`request ${requestId} received TRACK_STATUS_OK`);
+          resolve({
+            largestObject: m.parameters.largestObject,
+            expires: m.parameters.expires ?? 0,
+            trackProperties: m.trackProperties,
+          });
+          break;
+        }
+        case ControlMessageType.RequestError: {
+          responded = true;
+          const err = new TrackStatusError(parseRequestError(frame.body));
+          this.logger.info(`request ${requestId} failed: ${err.message}`);
+          reject(err);
+          break;
+        }
+        default:
+          throw unexpected(frame.type, `on request ${requestId}`);
       }
     }
   }

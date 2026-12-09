@@ -5,6 +5,7 @@ import {
   RequestUpdateError,
   SessionClosedError,
   SubscribeError,
+  TrackStatusError,
 } from "./errors";
 import type { Logger } from "./logger";
 import { Session, UNKNOWN_TRACK_ALIAS_TIMEOUT_MS } from "./session";
@@ -66,9 +67,11 @@ import {
   encodeRequestError,
   encodeRequestOk,
   encodeSubscribeOk,
+  encodeTrackStatusOk,
   parseRequestError,
   parseRequestUpdate,
   parseSubscribe,
+  parseTrackStatus,
 } from "./wire/request";
 import type { RequestUpdate, Subscribe, SubscribeOk } from "./wire/request";
 import { StreamType } from "./wire/streams";
@@ -1461,6 +1464,191 @@ describe("Session subscription update", () => {
       await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
     },
   );
+});
+
+describe("Session trackStatus", () => {
+  async function acceptTrackStatus(
+    server: FakeServer,
+  ): Promise<{ request: ServerRequest; msg: Subscribe }> {
+    const request = await server.acceptRequest();
+    const msg = parseTrackStatus(
+      await request.expect(ControlMessageType.TrackStatus),
+    );
+    return { request, msg };
+  }
+
+  const ok = encodeTrackStatusOk({ parameters: {}, trackProperties: [] });
+
+  it("sends TRACK_STATUS with FIN and resolves with the track status", async () => {
+    const { session, server } = await connect();
+    await subscribe(session, server);
+    const pending = session.trackStatus(["ns"], "track");
+    const { request, msg } = await acceptTrackStatus(server);
+    expect(msg).toEqual({
+      requestId: 2,
+      track: { namespace: [bytes("ns")], name: bytes("track") },
+      parameters: {},
+    });
+    expect(await request.read()).toBeNull();
+    request.send(
+      encodeTrackStatusOk({
+        parameters: { expires: 1000, largestObject: { group: 4, object: 5 } },
+        trackProperties: [{ type: 0x78, value: 9 }],
+      }),
+    );
+    request.fin();
+    expect(await pending).toEqual({
+      largestObject: { group: 4, object: 5 },
+      expires: 1000,
+      trackProperties: [{ type: 0x78, value: 9 }],
+    });
+    const next = session.subscribe(["ns"], "track");
+    const { msg: sub } = await server.acceptSubscribe();
+    expect(sub.requestId).toBe(4);
+    next.catch(() => {});
+  });
+
+  it("resolves without LARGEST_OBJECT and EXPIRES", async () => {
+    const { session, server } = await connect();
+    const pending = session.trackStatus(["ns"], "track");
+    const { request } = await acceptTrackStatus(server);
+    request.send(ok);
+    request.fin();
+    const status = await pending;
+    expect(status.largestObject).toBeUndefined();
+    expect(status.expires).toBe(0);
+  });
+
+  it("encodes INCLUDE_PROPERTIES", async () => {
+    const { session, server } = await connect();
+    session
+      .trackStatus(["ns"], "track", { includeProperties: false })
+      .catch(() => {});
+    const { msg } = await acceptTrackStatus(server);
+    expect(msg.parameters).toEqual({ includeProperties: false });
+  });
+
+  it("rejects with TrackStatusError on REQUEST_ERROR", async () => {
+    const { session, server } = await connect();
+    const pending = session.trackStatus(["ns"], "track");
+    const { request } = await acceptTrackStatus(server);
+    const redirect = {
+      connectUri: "https://other/moq",
+      track: { namespace: [bytes("x")], name: bytes("y") },
+    };
+    request.send(
+      encodeRequestError({
+        errorCode: RequestErrorCode.Redirect,
+        retryInterval: 1001,
+        reason: "moved",
+        details: [encodeRedirect(redirect)],
+      }),
+    );
+    request.fin();
+    const err: unknown = await pending.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TrackStatusError);
+    expect(err).toMatchObject({
+      code: RequestErrorCode.Redirect,
+      retryInterval: 1001,
+      reason: "moved",
+      redirect,
+    });
+    expect(server.transport.closeInfo).toBeUndefined();
+  });
+
+  it("fails when the publisher sends FIN before responding", async () => {
+    const { session, server } = await connect();
+    const pending = session.trackStatus(["ns"], "track");
+    const { request } = await acceptTrackStatus(server);
+    request.fin();
+    await expect(pending).rejects.toThrow("before responding");
+  });
+
+  it("fails when the publisher resets the request stream", async () => {
+    const { session, server } = await connect();
+    const pending = session.trackStatus(["ns"], "track");
+    const { request } = await acceptTrackStatus(server);
+    request.reset();
+    await expect(pending).rejects.toThrow("was reset");
+    expect(server.transport.closeInfo).toBeUndefined();
+  });
+
+  it("ignores a GOAWAY on the request stream", async () => {
+    const { session, server } = await connect();
+    const pending = session.trackStatus(["ns"], "track");
+    const { request } = await acceptTrackStatus(server);
+    request.send(encodeGoAway({ newSessionUri: "", timeout: 0 }));
+    request.send(ok);
+    await expect(pending).resolves.toMatchObject({ expires: 0 });
+  });
+
+  it.each([
+    ["SUBSCRIBE_OK", [subscribeOk()]],
+    ["a message after REQUEST_OK", [ok, ok]],
+    [
+      "a second GOAWAY",
+      [
+        encodeGoAway({ newSessionUri: "", timeout: 0 }),
+        encodeGoAway({ newSessionUri: "", timeout: 0 }),
+      ],
+    ],
+  ])("closes with UNEXPECTED_MESSAGE on %s", async (_, messages) => {
+    const { session, server } = await connect();
+    const pending = session.trackStatus(["ns"], "track");
+    const { request } = await acceptTrackStatus(server);
+    for (const m of messages) {
+      request.send(m);
+    }
+    await expectClosedWith(session, SessionErrorCode.UnexpectedMessage);
+    await pending.catch(() => {});
+  });
+
+  it("closes with INVALID_PARAMETER on a parameter not allowed in TRACK_STATUS_OK", async () => {
+    const { session, server } = await connect();
+    const pending = session.trackStatus(["ns"], "track");
+    const { request } = await acceptTrackStatus(server);
+    request.send(
+      encodeTrackStatusOk({
+        parameters: { subscriberPriority: 1 },
+        trackProperties: [],
+      }),
+    );
+    await expectClosedWith(session, SessionErrorCode.InvalidParameter);
+    await expect(pending).rejects.toBeInstanceOf(SessionClosedError);
+  });
+
+  it("cancels the request when its signal aborts", async () => {
+    const { session, server } = await connect();
+    const ac = new AbortController();
+    const pending = session.trackStatus(["ns"], "track", {
+      signal: ac.signal,
+    });
+    const { request } = await acceptTrackStatus(server);
+    ac.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(streamErrorCode(await request.bidi.stopSending)).toBe(
+      StreamErrorCode.Cancelled,
+    );
+  });
+
+  it("rejects an already aborted signal without sending TRACK_STATUS", async () => {
+    const { session, server } = await connect();
+    await expect(
+      session.trackStatus(["ns"], "track", { signal: AbortSignal.abort() }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(server.transport.clientBidiStreams).toBe(0);
+  });
+
+  it("rejects with SessionClosedError when the session closes", async () => {
+    const { session, server } = await connect();
+    const pending = session.trackStatus(["ns"], "track");
+    await acceptTrackStatus(server);
+    session.close(0x10, "bye");
+    await expect(pending).rejects.toBeInstanceOf(SessionClosedError);
+    await expect(session.trackStatus(["ns"], "track")).rejects.toBeInstanceOf(
+      SessionClosedError,
+    );
+  });
 });
 
 describe("Session incoming requests", () => {

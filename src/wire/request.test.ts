@@ -19,6 +19,8 @@ import {
   encodeRequestUpdate,
   encodeSubscribe,
   encodeSubscribeOk,
+  encodeTrackStatus,
+  encodeTrackStatusOk,
   parsePublishDone,
   parsePublishStateNotify,
   parseRequestError,
@@ -27,6 +29,8 @@ import {
   parseRequestUpdate,
   parseSubscribe,
   parseSubscribeOk,
+  parseTrackStatus,
+  parseTrackStatusOk,
 } from "./request";
 import type { RequestUpdate, Subscribe } from "./request";
 import { expectCode, hex } from "./test_util";
@@ -336,6 +340,99 @@ describe("PUBLISH_STATE_NOTIFY", () => {
           ),
         ),
       SessionErrorCode.InvalidParameter,
+    );
+  });
+});
+
+describe("TRACK_STATUS", () => {
+  it("encodes the wire format", () => {
+    expect(
+      encodeTrackStatus({
+        requestId: 2,
+        track: { namespace: [text("a")], name: text("b") },
+        parameters: { includeProperties: false },
+      }),
+    ).toEqual(hex("0d 09 02 01 01 61 01 62 01 35 00"));
+  });
+
+  it("round trips", () => {
+    const m: Subscribe = {
+      requestId: 4,
+      track: { namespace: [text("x")], name: text("yz") },
+      parameters: {
+        authorizationTokens: [new Uint8Array([1])],
+        includeProperties: true,
+      },
+    };
+    expect(
+      parseTrackStatus(
+        body(encodeTrackStatus(m), ControlMessageType.TrackStatus),
+      ),
+    ).toEqual(m);
+  });
+
+  it("enforces the size limit", () => {
+    const m: Subscribe = {
+      requestId: 0,
+      track: { namespace: [], name: new Uint8Array(100) },
+      parameters: {},
+    };
+    expect(() => encodeTrackStatus(m, 100)).toThrow(RangeError);
+  });
+
+  it("rejects delivery parameters", () => {
+    const bytes = encodeTrackStatus({
+      requestId: 0,
+      track: { namespace: [], name: new Uint8Array() },
+      parameters: { subscriberPriority: 1 },
+    });
+    expectCode(
+      () => parseTrackStatus(body(bytes, ControlMessageType.TrackStatus)),
+      SessionErrorCode.InvalidParameter,
+    );
+  });
+});
+
+describe("TRACK_STATUS_OK", () => {
+  it("encodes a REQUEST_OK", () => {
+    expect(
+      encodeTrackStatusOk({
+        parameters: { expires: 5, largestObject: { group: 1, object: 2 } },
+        trackProperties: [{ type: 0x2, value: 7 }],
+      }),
+    ).toEqual(hex("07 08 02 08 05 01 01 02 02 07"));
+  });
+
+  it("round trips with parameters and track properties", () => {
+    const m = {
+      parameters: { expires: 100, largestObject: { group: 3, object: 4 } },
+      trackProperties: [
+        { type: 0x2, value: 7 },
+        { type: 0x3, value: new Uint8Array([1, 2]) },
+      ],
+    };
+    expect(
+      parseTrackStatusOk(
+        body(encodeTrackStatusOk(m), ControlMessageType.RequestOk),
+      ),
+    ).toEqual(m);
+  });
+
+  it("rejects parameters not allowed in TRACK_STATUS_OK", () => {
+    const bytes = encodeTrackStatusOk({
+      parameters: { groupOrder: 1 },
+      trackProperties: [],
+    });
+    expectCode(
+      () => parseTrackStatusOk(body(bytes, ControlMessageType.RequestOk)),
+      SessionErrorCode.InvalidParameter,
+    );
+  });
+
+  it("rejects truncated track properties", () => {
+    expectCode(
+      () => parseTrackStatusOk(hex("00 03 05")),
+      SessionErrorCode.MalformedMessage,
     );
   });
 });
