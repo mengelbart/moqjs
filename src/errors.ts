@@ -82,6 +82,30 @@ export class FetchError extends MoqError {
   }
 }
 
+// The publisher rejected a TRACK_STATUS with REQUEST_ERROR. reason is the
+// unsanitized peer text.
+export class TrackStatusError extends MoqError {
+  readonly code: varint;
+  // Minimum time in milliseconds before retrying, plus one. 0 means do not retry.
+  readonly retryInterval: varint;
+  readonly reason: string;
+  // Where to retry, for code REDIRECT.
+  readonly redirect?: Redirect;
+  // Mandatory Track Properties the publisher does not understand, for code
+  // UNSUPPORTED_EXTENSION.
+  readonly unsupportedProperties?: varint[];
+
+  constructor(e: RequestError) {
+    super(`track status error ${e.errorCode}: ${sanitize(e.reason)}`);
+    this.name = "TrackStatusError";
+    this.code = e.errorCode;
+    this.retryInterval = e.retryInterval;
+    this.reason = e.reason;
+    this.redirect = e.redirect;
+    this.unsupportedProperties = e.unsupportedProperties;
+  }
+}
+
 // The session ended while an operation was pending or a subscription was open.
 export class SessionClosedError extends MoqError {
   readonly code: number;

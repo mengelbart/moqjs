@@ -3,8 +3,8 @@
 TypeScript client for Media over QUIC Transport (MoQT) over WebTransport.
 
 - Targets [draft-ietf-moq-transport-23](https://datatracker.ietf.org/doc/html/draft-ietf-moq-transport-23).
-  Session setup, the control streams, GOAWAY, SUBSCRIBE on request streams,
-  subgroup streams, object datagrams, FETCH on request streams, fetch
+  Session setup, the control streams, GOAWAY, SUBSCRIBE, FETCH and
+  TRACK_STATUS on request streams, subgroup streams, object datagrams, fetch
   streams and subscription fill streams follow draft-23.
 - Subscriber only: the library subscribes to tracks and receives objects. It
   does not announce or publish tracks.
@@ -90,7 +90,7 @@ await session.closed;
 - `session.peerSetup` holds the `SetupOptions` the server sent, such as its
   `implementation` and `maxControlMessageSize`.
 - `ongoaway(newSessionUri, timeout)` is called on GOAWAY. Without it the
-  session closes. `subscribe` rejects after a GOAWAY.
+  session closes. `subscribe` and `trackStatus` reject after a GOAWAY.
 - `session.subscribe(trackNamespace, trackName, options?)` opens a request
   stream, sends `SUBSCRIBE`, resolves with a `Subscription` after
   `SUBSCRIBE_OK` and rejects with a `SubscribeError` on `REQUEST_ERROR`. The
@@ -162,6 +162,13 @@ await session.closed;
   or an `end-of-group` or `end-of-track` marker. Cancelling the readable or
   leaving iteration early cancels the fetch, `Fetch.cancel()` does the same
   and resolves once `Fetch.done` settles.
+- `session.trackStatus(trackNamespace, trackName, options?)` sends
+  `TRACK_STATUS` on a new request stream and resolves with a `TrackStatus`
+  holding `largestObject` (absent if the track has no objects), `expires` and
+  `trackProperties` from the `REQUEST_OK`. It rejects with a `TrackStatusError`,
+  which has the fields of `SubscribeError`, on `REQUEST_ERROR`. Options:
+  `includeProperties` (the `INCLUDE_PROPERTIES` parameter, default true) and
+  `signal`, which rejects a pending request and cancels its stream.
 - `session.close(code?, reason?)` closes the session, `code` defaults to
   `SessionErrorCode.NoError`. `session.closed` resolves with the close `code`
   and `reason` when either side closes the session, and rejects with a

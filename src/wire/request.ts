@@ -353,3 +353,49 @@ export function parsePublishStateNotify(body: Uint8Array): MessageParameters {
     readMessageParameters(r, PUBLISH_STATE_NOTIFY_PARAMETERS),
   );
 }
+
+const TRACK_STATUS_PARAMETERS: ReadonlySet<ParameterType> = new Set([
+  ParameterType.AuthorizationToken,
+  ParameterType.IncludeProperties,
+]);
+
+// TRACK_STATUS (§9.12) has the SUBSCRIBE format.
+export function encodeTrackStatus(m: Subscribe, maxSize?: number): Uint8Array {
+  return encodeControlMessage(
+    ControlMessageType.TrackStatus,
+    (w) => {
+      w.writeVi64(m.requestId);
+      writeFullTrackName(w, m.track);
+      writeMessageParameters(w, m.parameters);
+    },
+    maxSize,
+  );
+}
+
+export function parseTrackStatus(body: Uint8Array): Subscribe {
+  return parseBody(body, (r) => ({
+    requestId: r.readVi64(),
+    track: readFullTrackName(r),
+    parameters: readMessageParameters(r, TRACK_STATUS_PARAMETERS),
+  }));
+}
+
+// TRACK_STATUS_OK, a REQUEST_OK answering TRACK_STATUS (§9.3).
+export interface TrackStatusOk {
+  parameters: MessageParameters;
+  trackProperties: KeyValuePair[];
+}
+
+export function encodeTrackStatusOk(m: TrackStatusOk): Uint8Array {
+  return encodeControlMessage(ControlMessageType.RequestOk, (w) => {
+    writeMessageParameters(w, m.parameters);
+    writeKeyValuePairs(w, m.trackProperties);
+  });
+}
+
+export function parseTrackStatusOk(body: Uint8Array): TrackStatusOk {
+  return parseBody(body, (r) => ({
+    parameters: readMessageParameters(r, SUBSCRIBE_OK_PARAMETERS),
+    trackProperties: readKeyValuePairs(r),
+  }));
+}
