@@ -43,6 +43,7 @@ import {
   readControlMessageFrame,
 } from "./wire/framing";
 import type { ControlMessageFrame } from "./wire/framing";
+import { greaseKeyValuePairs, greaseValue, isGrease } from "./wire/grease";
 import { readKeyValuePairs, writeKeyValuePairs } from "./wire/key_value";
 import type { KeyValuePair } from "./wire/key_value";
 import {
@@ -545,6 +546,40 @@ describe("Session setup", () => {
     expect((await pending).peerSetup).toEqual({});
   });
 
+  it("sends greased setup options only when enabled", async () => {
+    let pending = Session.connect(SERVER_URL, { grease: true });
+    let server = new FakeServer(transports[0]!);
+    const pairs = await server.acceptSetup();
+    await pending;
+    const greased = pairs.filter((kv) => isGrease(kv.type));
+    expect(greased.length).toBeGreaterThanOrEqual(1);
+    expect(pairs.length - greased.length).toBe(1);
+
+    pending = Session.connect(SERVER_URL);
+    server = new FakeServer(transports[1]!);
+    expect((await server.acceptSetup()).some((kv) => isGrease(kv.type))).toBe(
+      false,
+    );
+    await pending;
+  });
+
+  it("ignores greased setup options from the server", async () => {
+    const pending = Session.connect(SERVER_URL);
+    const server = new FakeServer(transports[0]!);
+    await server.readClientSetup();
+    server
+      .openStream()
+      .push(
+        encodeSetup({ maxRequestUpdates: 3 }, [
+          ...greaseKeyValuePairs(3),
+          { type: greaseValue(0), value: new Uint8Array(1) },
+          { type: greaseValue(0), value: new Uint8Array(2) },
+        ]),
+      );
+    const session = await pending;
+    expect(session.peerSetup).toEqual({ maxRequestUpdates: 3 });
+  });
+
   it("passes certificate hashes to WebTransport", async () => {
     const raw = new Uint8Array(32).fill(1);
     const base64 = btoa(String.fromCharCode(...new Uint8Array(32).fill(2)));
@@ -955,6 +990,40 @@ describe("Session subscribe", () => {
     expect(logger.lines.some((l) => l.includes("not\nfound"))).toBe(false);
     request.fin();
     await request.bidi.finished;
+  });
+
+  it("keeps the session open on REQUEST_ERROR with greased code and details", async () => {
+    const { session, server } = await connect();
+    const pending = session.subscribe(["ns"], "track");
+    const { request } = await server.acceptSubscribe();
+    request.send(
+      encodeRequestError({
+        errorCode: greaseValue(3),
+        retryInterval: 0,
+        reason: "",
+        details: greaseKeyValuePairs(2),
+      }),
+    );
+    await expect(pending).rejects.toMatchObject({ code: greaseValue(3) });
+    const { sub, request: r2 } = await subscribe(
+      session,
+      server,
+      {},
+      {
+        trackProperties: greaseKeyValuePairs(2),
+      },
+    );
+    r2.send(
+      encodePublishDone({
+        statusCode: greaseValue(4),
+        streamCount: 0,
+        reason: "",
+      }),
+    );
+    await expect(sub.done).resolves.toMatchObject({
+      statusCode: greaseValue(4),
+    });
+    expect(transports[0]!.closeInfo).toBeUndefined();
   });
 
   it("reports the REDIRECT error detail", async () => {

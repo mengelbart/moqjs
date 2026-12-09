@@ -84,9 +84,10 @@ await session.closed;
 ### API overview
 
 - `Session.connect(url, options?)` connects and exchanges SETUP messages.
-  Options: `serverCertificateHashes`, `logger`, `signal`, `ongoaway` and
+  Options: `serverCertificateHashes`, `logger`, `signal`, `ongoaway`,
   `implementation` (the `MOQT_IMPLEMENTATION` setup option, default `moqjs`,
-  empty to omit it).
+  empty to omit it) and `grease` (adds random greased setup options, off by
+  default).
 - `session.peerSetup` holds the `SetupOptions` the server sent, such as its
   `implementation` and `maxControlMessageSize`.
 - `ongoaway(newSessionUri, timeout)` is called on GOAWAY. Without it the
