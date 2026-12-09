@@ -1,4 +1,5 @@
 import { MoqError } from "./errors";
+import type { RequestUpdateError } from "./errors";
 import type { Logger } from "./logger";
 import type { RequestStream } from "./request_stream";
 import type { varint } from "./wire/vi64";
@@ -9,7 +10,7 @@ import {
   defaultPublisherPriority,
 } from "./wire/objects";
 import type { Location, TrackNamespace } from "./wire/primitives";
-import type { PublishDone, SubscribeOk } from "./wire/request";
+import type { PublishDone, RequestOk, SubscribeOk } from "./wire/request";
 import { StreamErrorCode } from "./wire/request";
 
 // Time to wait for late objects after PUBLISH_DONE before ending.
@@ -83,11 +84,23 @@ export interface SubscribeOptions {
   groupOrder?: GroupOrder;
   // Without a filter the publisher sends all objects.
   filter?: SubscribeFilter;
+  // Starts the subscription paused.
+  paused?: boolean;
   // Aborting rejects a pending subscribe or unsubscribes an active one.
   signal?: AbortSignal;
   // Called on GOAWAY on this request with the URI to re-subscribe at, empty
   // for the current one, and the publisher's timeout in milliseconds.
   ongoaway?: (newSessionUri: string, timeout: varint) => void;
+}
+
+// Changes to an active subscription. Omitted fields remain unchanged.
+export interface UpdateOptions {
+  // Pauses or resumes delivery of objects.
+  paused?: boolean;
+  // Subscriber priority, 0 is the highest.
+  priority?: number;
+  // Replaces the filter, null removes it.
+  filter?: SubscribeFilter | null;
 }
 
 // How a subscription ended. statusCode and streamCount come from
@@ -106,7 +119,8 @@ export interface Subscription {
   readonly trackAlias: varint;
   // Milliseconds after which the publisher ends the subscription, 0 if never.
   readonly expires: varint;
-  // Largest Object from SUBSCRIBE_OK, updated by PUBLISH_STATE_NOTIFY.
+  // Largest Object from SUBSCRIBE_OK, updated by PUBLISH_STATE_NOTIFY and
+  // update responses.
   readonly largestObject?: Location;
   readonly trackProperties: KeyValuePair[];
   // Objects of the track. Cancelling it unsubscribes.
@@ -115,11 +129,25 @@ export interface Subscription {
   readonly done: Promise<SubscriptionDone>;
   // Cancels the request stream, closes readable and resolves once done settles.
   unsubscribe(): Promise<void>;
+  // Sends REQUEST_UPDATE, waiting while the peer's MAX_REQUEST_UPDATES are
+  // outstanding. Resolves on REQUEST_OK, which may extend expires. Rejects
+  // with RequestUpdateError on REQUEST_ERROR, after which the publisher ends
+  // the subscription.
+  update(options?: UpdateOptions): Promise<void>;
 }
 
 export interface SubscriptionContext {
   logger: Logger;
   remove(sub: TrackSubscription): void;
+  // Peer's MAX_REQUEST_UPDATES, 0 if unlimited.
+  maxRequestUpdates(): varint;
+  // Encodes a REQUEST_UPDATE for sub with a new Request ID.
+  encodeUpdate(sub: TrackSubscription, options: UpdateOptions): Uint8Array;
+}
+
+interface PendingUpdate {
+  resolve(): void;
+  reject(err: unknown): void;
 }
 
 type State = "pending" | "active" | "draining" | "ended";
@@ -149,6 +177,10 @@ export class TrackSubscription implements Subscription {
   // Set by PUBLISH_DONE while late objects may still arrive.
   private publishDone?: PublishDone;
   private timer?: ReturnType<typeof setTimeout>;
+  // REQUEST_UPDATEs awaiting a response, oldest first.
+  private updates: PendingUpdate[] = [];
+  private updateWaiters: (() => void)[] = [];
+  private updateFailed = false;
   private resolveReady!: () => void;
   private rejectReady!: (err: unknown) => void;
   private resolveDone!: (d: SubscriptionDone) => void;
@@ -212,6 +244,42 @@ export class TrackSubscription implements Subscription {
     );
   }
 
+  // True while a REQUEST_UPDATE awaits its response.
+  get updating(): boolean {
+    return this.updates.length > 0;
+  }
+
+  async update(options: UpdateOptions = {}): Promise<void> {
+    for (;;) {
+      if (this.state !== "active" || this.updateFailed) {
+        throw new MoqError("subscription is not active");
+      }
+      const max = this.ctx.maxRequestUpdates();
+      if (max === 0 || this.updates.length < max) {
+        break;
+      }
+      await new Promise<void>((resolve) => this.updateWaiters.push(resolve));
+    }
+    const message = this.ctx.encodeUpdate(this, options);
+    let update!: PendingUpdate;
+    const response = new Promise<void>((resolve, reject) => {
+      update = { resolve, reject };
+    });
+    this.updates.push(update);
+    this.request.write(message).catch((err) => {
+      // The update never reached the peer, so it stops being outstanding.
+      const i = this.updates.indexOf(update);
+      if (i >= 0) {
+        this.updates.splice(i, 1);
+      }
+      update.reject(
+        new MoqError("failed to send REQUEST_UPDATE", { cause: err }),
+      );
+      this.wakeUpdateWaiters();
+    });
+    return response;
+  }
+
   // Cancels the request stream and ends the subscription, a pending
   // subscribe rejects with reason.
   cancel(reason?: unknown) {
@@ -239,6 +307,29 @@ export class TrackSubscription implements Subscription {
     this.resolveReady();
   }
 
+  // Resolves the oldest outstanding update.
+  onUpdateOk(m: RequestOk) {
+    if (m.parameters.expires !== undefined) {
+      this.expires = m.parameters.expires;
+    }
+    if (m.parameters.largestObject) {
+      this.largestObject = m.parameters.largestObject;
+    }
+    this.updates.shift()?.resolve();
+    this.wakeUpdateWaiters();
+  }
+
+  // Rejects all outstanding updates, a receiver may answer several with one
+  // REQUEST_ERROR (§9.5). Only the oldest stops being outstanding.
+  onUpdateError(err: RequestUpdateError) {
+    this.updateFailed = true;
+    for (const u of this.updates) {
+      u.reject(err);
+    }
+    this.updates.shift();
+    this.wakeUpdateWaiters();
+  }
+
   // Ends the subscription once all streams finished or after timeoutMs.
   onPublishDone(d: PublishDone, timeoutMs: number) {
     if (this.state !== "active") {
@@ -262,6 +353,7 @@ export class TrackSubscription implements Subscription {
     clearTimeout(this.timer);
     this.rejectReady(err);
     this.rejectDone(err);
+    this.rejectUpdates(err);
     if (this.readableOpen) {
       this.readableOpen = false;
       this.controller.error(err);
@@ -325,6 +417,7 @@ export class TrackSubscription implements Subscription {
     clearTimeout(this.timer);
     this.closeReadable();
     this.resolveDone(d);
+    this.rejectUpdates(new MoqError("subscription ended"));
     this.ctx.remove(this);
   }
 
@@ -334,6 +427,22 @@ export class TrackSubscription implements Subscription {
       this.controller.close();
     }
     this.wake();
+  }
+
+  // Rejects outstanding updates, which stay counted until their responses.
+  private rejectUpdates(err: unknown) {
+    for (const u of this.updates) {
+      u.reject(err);
+    }
+    this.wakeUpdateWaiters();
+  }
+
+  private wakeUpdateWaiters() {
+    const waiters = this.updateWaiters;
+    this.updateWaiters = [];
+    for (const w of waiters) {
+      w();
+    }
   }
 
   private wake() {

@@ -3,6 +3,7 @@ import { ControlStreamReader } from "./control_stream";
 import {
   MoqError,
   ProtocolError,
+  RequestUpdateError,
   SessionClosedError,
   SubscribeError,
 } from "./errors";
@@ -23,6 +24,7 @@ import type {
   SubscribeOptions,
   Subscription,
   SubscriptionContext,
+  UpdateOptions,
 } from "./subscription";
 import type { varint } from "./wire/vi64";
 import {
@@ -49,11 +51,13 @@ import {
   RequestErrorCode,
   StreamErrorCode,
   encodeRequestError,
+  encodeRequestUpdate,
   encodeSubscribe,
   parsePublishDone,
   parsePublishStateNotify,
   parseRequestError,
   parseRequestId,
+  parseRequestOk,
   parseSubscribeOk,
 } from "./wire/request";
 import { StreamType, isSubgroupHeaderType } from "./wire/streams";
@@ -214,6 +218,25 @@ function subscribeParameters(options: SubscribeOptions): MessageParameters {
   if (options.filter) {
     params.locationFilter = toLocationFilter(options.filter);
   }
+  if (options.paused) {
+    params.paused = true;
+  }
+  return params;
+}
+
+function updateParameters(options: UpdateOptions): MessageParameters {
+  const params: MessageParameters = {};
+  if (options.paused !== undefined) {
+    params.paused = options.paused;
+  }
+  if (options.priority !== undefined) {
+    params.subscriberPriority = options.priority;
+  }
+  if (options.filter === null) {
+    params.locationFilter = { type: LocationFilterType.None };
+  } else if (options.filter) {
+    params.locationFilter = toLocationFilter(options.filter);
+  }
   return params;
 }
 
@@ -291,6 +314,8 @@ export class Session {
     this.subscriptionContext = {
       logger: this.logger,
       remove: (sub) => this.removeSubscription(sub),
+      maxRequestUpdates: () => this.serverSetup?.maxRequestUpdates ?? 0,
+      encodeUpdate: (sub, options) => this.encodeUpdate(sub, options),
     };
 
     conn.closed.then(
@@ -486,6 +511,23 @@ export class Session {
     );
   }
 
+  // Encodes a REQUEST_UPDATE for sub with the next Request ID (§9.5).
+  private encodeUpdate(
+    sub: TrackSubscription,
+    options: UpdateOptions,
+  ): Uint8Array {
+    const requestId = this.nextRequestId;
+    const message = encodeRequestUpdate(
+      { requestId, parameters: updateParameters(options) },
+      this.peerMaxControlMessageSize,
+    );
+    this.nextRequestId += 2;
+    this.logger.debug(
+      `updating request ${sub.requestId} with request ${requestId}`,
+    );
+    return message;
+  }
+
   // Reads the responses on a SUBSCRIBE request stream (§6.4.2, §9.7, §9.9).
   private async runSubscription(
     sub: TrackSubscription,
@@ -565,13 +607,36 @@ export class Session {
         }
         case ControlMessageType.RequestError: {
           if (phase !== "response") {
-            throw unexpected(frame.type, `on request ${sub.requestId}`);
+            if (!sub.updating) {
+              throw unexpected(frame.type, `on request ${sub.requestId}`);
+            }
+            const err = new RequestUpdateError(parseRequestError(frame.body));
+            this.logger.info(
+              `update of request ${sub.requestId} failed: ${err.message}`,
+            );
+            sub.onUpdateError(err);
+            break;
           }
           phase = "done";
           const m = parseRequestError(frame.body);
           const err = new SubscribeError(m);
           this.logger.info(`request ${sub.requestId} failed: ${err.message}`);
           sub.fail(err);
+          break;
+        }
+        case ControlMessageType.RequestOk: {
+          if (!sub.updating) {
+            throw unexpected(frame.type, `on request ${sub.requestId}`);
+          }
+          const m = parseRequestOk(frame.body);
+          if (m.trackProperties.length > 0) {
+            throw new WireError(
+              SessionErrorCode.InvalidField,
+              `REQUEST_OK with track properties on request ${sub.requestId}`,
+            );
+          }
+          this.logger.debug(`update of request ${sub.requestId} succeeded`);
+          sub.onUpdateOk(m);
           break;
         }
         case ControlMessageType.PublishDone: {

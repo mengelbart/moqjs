@@ -15,16 +15,20 @@ import {
   encodePublishStateNotify,
   encodeRedirect,
   encodeRequestError,
+  encodeRequestOk,
+  encodeRequestUpdate,
   encodeSubscribe,
   encodeSubscribeOk,
   parsePublishDone,
   parsePublishStateNotify,
   parseRequestError,
   parseRequestId,
+  parseRequestOk,
+  parseRequestUpdate,
   parseSubscribe,
   parseSubscribeOk,
 } from "./request";
-import type { Subscribe } from "./request";
+import type { RequestUpdate, Subscribe } from "./request";
 import { expectCode, hex } from "./test_util";
 
 // Returns the body of an encoded message after checking its type.
@@ -128,6 +132,83 @@ describe("SUBSCRIBE_OK", () => {
     expectCode(
       () => parseSubscribeOk(body(bytes, ControlMessageType.SubscribeOk)),
       SessionErrorCode.MalformedMessage,
+    );
+  });
+});
+
+describe("REQUEST_UPDATE", () => {
+  it("encodes the wire format", () => {
+    expect(
+      encodeRequestUpdate({
+        requestId: 2,
+        parameters: { paused: true, subscriberPriority: 5 },
+      }),
+    ).toEqual(hex("02 06 02 02 11 01 0f 05"));
+  });
+
+  it("round trips", () => {
+    const m: RequestUpdate = {
+      requestId: 2n ** 62n,
+      parameters: {
+        paused: false,
+        subscriberPriority: 0,
+        locationFilter: { type: 0x0 },
+        authorizationTokens: [new Uint8Array([1])],
+        newGroupRequest: 4,
+      },
+    };
+    expect(
+      parseRequestUpdate(
+        body(encodeRequestUpdate(m), ControlMessageType.RequestUpdate),
+      ),
+    ).toEqual(m);
+  });
+
+  it("enforces the size limit", () => {
+    const m: RequestUpdate = {
+      requestId: 0,
+      parameters: { authorizationTokens: [new Uint8Array(100)] },
+    };
+    expect(() => encodeRequestUpdate(m, 100)).toThrow(RangeError);
+  });
+
+  it("rejects parameters not allowed in REQUEST_UPDATE", () => {
+    const bytes = encodeRequestUpdate({
+      requestId: 0,
+      parameters: { groupOrder: 1 },
+    });
+    expectCode(
+      () => parseRequestUpdate(body(bytes, ControlMessageType.RequestUpdate)),
+      SessionErrorCode.InvalidParameter,
+    );
+  });
+});
+
+describe("REQUEST_OK", () => {
+  it("encodes the wire format", () => {
+    expect(
+      encodeRequestOk({ parameters: { expires: 100 }, trackProperties: [] }),
+    ).toEqual(hex("07 03 01 08 64"));
+  });
+
+  it("round trips with parameters and track properties", () => {
+    const m = {
+      parameters: { expires: 5, largestObject: { group: 3, object: 4 } },
+      trackProperties: [{ type: 0x2, value: 7 }],
+    };
+    expect(
+      parseRequestOk(body(encodeRequestOk(m), ControlMessageType.RequestOk)),
+    ).toEqual(m);
+  });
+
+  it("rejects parameters not allowed in REQUEST_OK", () => {
+    const bytes = encodeRequestOk({
+      parameters: { paused: true },
+      trackProperties: [],
+    });
+    expectCode(
+      () => parseRequestOk(body(bytes, ControlMessageType.RequestOk)),
+      SessionErrorCode.InvalidParameter,
     );
   });
 });

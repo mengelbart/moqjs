@@ -7,10 +7,12 @@ export type {
   SubscribeOptions,
   Subscription,
   SubscriptionDone,
+  UpdateOptions,
 } from "./subscription";
 export {
   MoqError,
   ProtocolError,
+  RequestUpdateError,
   SessionClosedError,
   SubscribeError,
 } from "./errors";
