@@ -51,6 +51,7 @@ import { SessionErrorCode, WireError } from "./wire/errors";
 import { encodeFetch, parseFetchOk, readFetchHeader } from "./wire/fetch";
 import { DEFAULT_MAX_CONTROL_MESSAGE_SIZE } from "./wire/framing";
 import type { ControlMessageFrame } from "./wire/framing";
+import { greaseKeyValuePairs } from "./wire/grease";
 import { isOddType } from "./wire/key_value";
 import {
   encodeSubscribeNamespace,
@@ -111,6 +112,8 @@ export interface ConnectOptions {
   signal?: AbortSignal;
   // Value of the MOQT_IMPLEMENTATION setup option, empty to omit it.
   implementation?: string;
+  // Adds random greased Setup Options (§13) to SETUP.
+  grease?: boolean;
   // Called on GOAWAY with the URI to migrate to, empty for the current one,
   // and the server's timeout in milliseconds, 0 if none.
   ongoaway?: (newSessionUri: string, timeout: varint) => void;
@@ -477,7 +480,10 @@ export class Session {
       );
       session = new Session(conn, control, options);
       await abortable(
-        session.setup(options.implementation ?? DEFAULT_IMPLEMENTATION),
+        session.setup(
+          options.implementation ?? DEFAULT_IMPLEMENTATION,
+          options.grease ?? false,
+        ),
         signal,
       );
     } catch (err) {
@@ -1322,9 +1328,15 @@ export class Session {
   }
 
   // Sends SETUP and resolves once the server's SETUP arrived.
-  private async setup(implementation: string): Promise<SetupOptions> {
+  private async setup(
+    implementation: string,
+    grease: boolean,
+  ): Promise<SetupOptions> {
     await this.controlWriter.write(
-      encodeSetup(implementation === "" ? {} : { implementation }),
+      encodeSetup(
+        implementation === "" ? {} : { implementation },
+        grease ? greaseKeyValuePairs(1 + Math.floor(Math.random() * 2)) : [],
+      ),
     );
     return this.established;
   }

@@ -95,9 +95,13 @@ function expectVi64(kv: KeyValuePair, what: string): varint {
   return kv.value;
 }
 
-// Encodes a SETUP message (§9.1) with the given options.
-export function encodeSetup(options: SetupOptions): Uint8Array {
-  const pairs: KeyValuePair[] = [];
+// Encodes a SETUP message (§9.1) with the given options and extra pairs, such
+// as greased options.
+export function encodeSetup(
+  options: SetupOptions,
+  extra: KeyValuePair[] = [],
+): Uint8Array {
+  const pairs: KeyValuePair[] = [...extra];
   if (options.maxAuthTokenCacheSize !== undefined) {
     pairs.push({
       type: SetupOptionType.MaxAuthTokenCacheSize,
