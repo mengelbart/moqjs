@@ -9,7 +9,18 @@ export type {
   SubscriptionDone,
   UpdateOptions,
 } from "./subscription";
+export { GapStatus } from "./fetch";
+export type {
+  Fetch,
+  FetchEnd,
+  FetchGap,
+  FetchOptions,
+  FetchRecord,
+  FetchedObject,
+  FillOptions,
+} from "./fetch";
 export {
+  FetchError,
   MoqError,
   ProtocolError,
   RequestUpdateError,

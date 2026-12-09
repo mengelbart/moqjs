@@ -73,6 +73,27 @@ import {
 import type { RequestUpdate, Subscribe, SubscribeOk } from "./wire/request";
 import { StreamType } from "./wire/streams";
 import { Writer } from "./wire/buffer";
+import { FetchError } from "./errors";
+import { GapStatus } from "./fetch";
+import type { Fetch, FetchOptions, FetchRecord } from "./fetch";
+import {
+  EndOfRange,
+  encodeFetchOk,
+  nextFetchPrior,
+  parseFetch,
+  writeFetchEntry,
+  writeFetchHeader,
+} from "./wire/fetch";
+import type {
+  Fetch as FetchMessage,
+  FetchEntry,
+  FetchOk,
+  FetchPrior,
+} from "./wire/fetch";
+import { GroupOrder as WireGroupOrder } from "./wire/parameters";
+import { hex } from "./wire/test_util";
+import { MAX_VI64 } from "./wire/vi64";
+import type { varint } from "./wire/vi64";
 
 // Readable stream fed by the test.
 class Pipe<T> {
@@ -699,10 +720,11 @@ describe("Session control stream", () => {
     });
   });
 
-  it("cancels fetch streams", async () => {
+  it("cancels fetch streams for unknown requests", async () => {
     const { session, server } = await connect();
     const s = server.openStream();
     s.push(vi64(StreamType.FetchHeader));
+    s.push(vi64(4));
     await s.cancelled;
     session.close();
     await expect(session.closed).resolves.toEqual({ code: 0, reason: "" });
@@ -1855,5 +1877,441 @@ describe("Session data plane", () => {
     const { session, server } = await connect();
     server.transport.dgrams.push(new Uint8Array([0x10, 0x07, 0x00]));
     await expectClosedWith(session, SessionErrorCode.InvalidStreamHeader);
+  });
+});
+
+async function acceptFetch(
+  server: FakeServer,
+): Promise<{ request: ServerRequest; msg: FetchMessage }> {
+  const request = await server.acceptRequest();
+  const msg = parseFetch(await request.expect(ControlMessageType.Fetch));
+  return { request, msg };
+}
+
+function fetchOk(m: Partial<FetchOk> = {}): Uint8Array {
+  return encodeFetchOk({ parameters: {}, trackProperties: [], ...m });
+}
+
+function fetchObject(
+  groupId: number,
+  objectId: number,
+  payload = "",
+): FetchEntry {
+  return {
+    type: "object",
+    groupId,
+    subgroupId: 0,
+    objectId,
+    publisherPriority: 1,
+    properties: [],
+    payload: bytes(payload),
+  };
+}
+
+// Opens a fetch stream for requestId and sends entries.
+function openFetchStream(
+  server: FakeServer,
+  requestId: varint,
+  entries: FetchEntry[],
+  order: WireGroupOrder = WireGroupOrder.Ascending,
+): OpenedStream {
+  const s = server.openStream();
+  s.push(
+    encodeWire((w) => {
+      writeFetchHeader(w, requestId);
+      let prior: FetchPrior | undefined;
+      for (const e of entries) {
+        writeFetchEntry(w, e, prior, order);
+        prior = nextFetchPrior(prior, e);
+      }
+    }),
+  );
+  return s;
+}
+
+async function collect(f: Fetch): Promise<FetchRecord[]> {
+  const out: FetchRecord[] = [];
+  for await (const r of f) {
+    out.push(r);
+  }
+  return out;
+}
+
+function gapRecord(
+  start: [number, varint],
+  end: [number, varint],
+  status = GapStatus.DoesNotExist,
+): FetchRecord {
+  return {
+    type: "gap",
+    status,
+    start: { group: start[0], object: start[1] },
+    end: { group: end[0], object: end[1] },
+  };
+}
+
+describe("Session fetch", () => {
+  it("sends FETCH and delivers objects, gaps and end markers", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track", {
+      start: { group: 1, object: 0 },
+      end: { group: 3 },
+    });
+    const { request, msg } = await acceptFetch(server);
+    expect(msg).toEqual({
+      requestId: 0,
+      track: { namespace: [bytes("ns")], name: bytes("track") },
+      parameters: {
+        locationFilter: {
+          type: LocationFilterType.AbsoluteStartGroupEnd,
+          start: { group: 1, object: 0 },
+          endGroup: 3,
+        },
+      },
+    });
+    request.send(
+      fetchOk({
+        parameters: { expires: 50, largestObject: { group: 2, object: 4 } },
+        trackProperties: [{ type: 2, value: 1 }],
+      }),
+    );
+    const f = await pending;
+    expect(f.expires).toBe(50);
+    expect(f.largestObject).toEqual({ group: 2, object: 4 });
+    expect(f.trackProperties).toEqual([{ type: 2, value: 1 }]);
+    const s = openFetchStream(server, 0, [
+      fetchObject(1, 1, "a"),
+      { type: "end-of-group" },
+      {
+        type: "end-of-range",
+        status: EndOfRange.Gone,
+        groupId: 2,
+        objectId: 1,
+      },
+      fetchObject(2, 2, "b"),
+    ]);
+    s.close();
+    expect(await collect(f)).toEqual([
+      gapRecord([1, 0], [1, 0]),
+      {
+        type: "object",
+        groupId: 1,
+        subgroupId: 0,
+        objectId: 1,
+        status: ObjectStatus.Normal,
+        publisherPriority: 1,
+        properties: [],
+        payload: bytes("a"),
+      },
+      { type: "end-of-group", location: { group: 1, object: 1 } },
+      gapRecord([2, 0], [2, 1], GapStatus.Gone),
+      expect.objectContaining({ type: "object", groupId: 2, objectId: 2 }),
+      gapRecord([2, 3], [2, 4]),
+    ]);
+    await expect(f.done).resolves.toBeUndefined();
+    request.fin();
+    await request.bidi.finished;
+  });
+
+  it("encodes fetch options as parameters", async () => {
+    const { session, server } = await connect();
+    const cases: [FetchOptions, MessageParameters][] = [
+      [{}, {}],
+      [
+        { start: { group: 2, object: 1 } },
+        {
+          locationFilter: {
+            type: LocationFilterType.AbsoluteStart,
+            start: { group: 2, object: 1 },
+          },
+        },
+      ],
+      [
+        {
+          end: { group: 4, object: 2 },
+          priority: 3,
+          groupOrder: GroupOrder.Descending,
+          fillTimeout: 100,
+        },
+        {
+          subscriberPriority: 3,
+          groupOrder: WireGroupOrder.Descending,
+          fillTimeout: 100,
+          locationFilter: {
+            type: LocationFilterType.AbsoluteRange,
+            start: { group: 0, object: 0 },
+            end: { group: 4, object: 2 },
+          },
+        },
+      ],
+    ];
+    for (const [options, parameters] of cases) {
+      void session.fetch(["ns"], "track", options).catch(() => {});
+      const { msg } = await acceptFetch(server);
+      expect(msg.parameters).toEqual(parameters);
+    }
+  });
+
+  it("rejects with FetchError on REQUEST_ERROR", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track");
+    const { request } = await acceptFetch(server);
+    request.send(
+      encodeRequestError({
+        errorCode: RequestErrorCode.InvalidRange,
+        retryInterval: 0,
+        reason: "empty",
+        details: [],
+      }),
+    );
+    request.fin();
+    const err: unknown = await pending.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(FetchError);
+    expect(err).toMatchObject({
+      code: RequestErrorCode.InvalidRange,
+      reason: "empty",
+    });
+    await request.bidi.finished;
+    const s = openFetchStream(server, 0, []);
+    await s.cancelled;
+  });
+
+  it("holds a data stream that arrives before FETCH_OK", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track", {
+      start: { group: 0, object: 0 },
+      end: { group: 0, object: 1 },
+    });
+    const { request } = await acceptFetch(server);
+    const s = openFetchStream(server, 0, [fetchObject(0, 0)]);
+    s.close();
+    await new Promise((r) => setTimeout(r, 0));
+    request.send(fetchOk());
+    const f = await pending;
+    expect(await collect(f)).toEqual([
+      expect.objectContaining({ type: "object", objectId: 0 }),
+      gapRecord([0, 1], [0, 1]),
+    ]);
+  });
+
+  it("reports gaps in descending group order", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track", {
+      groupOrder: GroupOrder.Descending,
+    });
+    const { request } = await acceptFetch(server);
+    request.send(
+      fetchOk({ parameters: { largestObject: { group: 3, object: 0 } } }),
+    );
+    const f = await pending;
+    const s = openFetchStream(
+      server,
+      0,
+      [fetchObject(3, 0), fetchObject(1, 0)],
+      WireGroupOrder.Descending,
+    );
+    s.close();
+    expect(await collect(f)).toEqual([
+      expect.objectContaining({ groupId: 3, objectId: 0 }),
+      gapRecord([2, 0], [2, MAX_VI64]),
+      expect.objectContaining({ groupId: 1, objectId: 0 }),
+      gapRecord([1, 1], [1, MAX_VI64]),
+      gapRecord([0, 0], [0, MAX_VI64]),
+    ]);
+  });
+
+  it("cancels the request and data streams when iteration stops", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track");
+    const { request } = await acceptFetch(server);
+    request.send(fetchOk());
+    const f = await pending;
+    const s = openFetchStream(server, 0, [fetchObject(0, 0)]);
+    for await (const r of f) {
+      expect(r.type).toBe("object");
+      break;
+    }
+    expect(streamErrorCode(await request.bidi.aborted)).toBe(
+      StreamErrorCode.Cancelled,
+    );
+    expect(streamErrorCode(await request.bidi.stopSending)).toBe(
+      StreamErrorCode.Cancelled,
+    );
+    expect(streamErrorCode(await s.cancelled)).toBe(StreamErrorCode.Cancelled);
+    await expect(f.done).resolves.toBeUndefined();
+  });
+
+  it("cancels a pending fetch when its signal aborts", async () => {
+    const { session, server } = await connect();
+    const ac = new AbortController();
+    const pending = session.fetch(["ns"], "track", { signal: ac.signal });
+    const { request } = await acceptFetch(server);
+    ac.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(streamErrorCode(await request.bidi.aborted)).toBe(
+      StreamErrorCode.Cancelled,
+    );
+  });
+
+  it("fails when the data stream is reset", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track");
+    const { request } = await acceptFetch(server);
+    request.send(fetchOk());
+    const f = await pending;
+    const s = openFetchStream(server, 0, [fetchObject(0, 0)]);
+    const reader = f.readable.getReader();
+    expect((await reader.read()).value?.type).toBe("object");
+    s.reset();
+    await expect(f.done).rejects.toThrow("was reset");
+    await expect(reader.read()).rejects.toThrow("was reset");
+  });
+
+  it("fails when the publisher closes the request before responding", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track");
+    const { request } = await acceptFetch(server);
+    request.fin();
+    await expect(pending).rejects.toThrow("before responding");
+  });
+
+  it("finishes the request stream after the publisher's FIN", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track");
+    const { request } = await acceptFetch(server);
+    request.send(fetchOk());
+    request.fin();
+    const f = await pending;
+    await request.bidi.finished;
+    openFetchStream(server, 0, [fetchObject(0, 0)]).close();
+    expect(await collect(f)).toHaveLength(1);
+  });
+
+  it("cancels a second data stream for the same fetch", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track");
+    const { request } = await acceptFetch(server);
+    request.send(fetchOk());
+    await pending;
+    openFetchStream(server, 0, []);
+    const second = openFetchStream(server, 0, []);
+    await second.cancelled;
+  });
+
+  it("closes with MALFORMED_OBJECT on invalid serialization flags", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track");
+    const { request } = await acceptFetch(server);
+    request.send(fetchOk());
+    await pending;
+    const s = openFetchStream(server, 0, []);
+    s.push(hex("80 82"));
+    await expectClosedWith(session, SessionErrorCode.MalformedObject);
+  });
+
+  it("closes with TRUNCATED_OBJECT on FIN inside an object", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track");
+    const { request } = await acceptFetch(server);
+    request.send(fetchOk());
+    await pending;
+    const s = openFetchStream(server, 0, []);
+    s.push(hex("1c 00"));
+    s.close();
+    await expectClosedWith(session, SessionErrorCode.TruncatedObject);
+  });
+
+  it("closes with INVALID_PARAMETER on a parameter not allowed in FETCH_OK", async () => {
+    const { session, server } = await connect();
+    session.fetch(["ns"], "track").catch(() => {});
+    const { request } = await acceptFetch(server);
+    request.send(fetchOk({ parameters: { paused: true } }));
+    await expectClosedWith(session, SessionErrorCode.InvalidParameter);
+  });
+
+  it("fails open fetches when the session closes", async () => {
+    const { session, server } = await connect();
+    const pending = session.fetch(["ns"], "track");
+    const { request } = await acceptFetch(server);
+    request.send(fetchOk());
+    const f = await pending;
+    const other = session.fetch(["ns"], "track");
+    await acceptFetch(server);
+    session.close();
+    await expect(f.done).rejects.toBeInstanceOf(SessionClosedError);
+    await expect(other).rejects.toBeInstanceOf(SessionClosedError);
+  });
+});
+
+describe("Session subscribe with fill", () => {
+  it("sends FILL_PARAMETERS and delivers the fill stream", async () => {
+    const { session, server } = await connect();
+    const { sub, msg } = await subscribe(
+      session,
+      server,
+      {
+        filter: { type: "next-object" },
+        fill: { filter: { type: "relative-start", startGroup: 2 } },
+      },
+      { parameters: { largestObject: { group: 5, object: 1 } } },
+    );
+    expect(msg.parameters.fillParameters).toEqual({
+      groupOrder: WireGroupOrder.Ascending,
+      locationFilter: { type: LocationFilterType.RelativeStart, startGroup: 2 },
+    });
+    const s = openFetchStream(server, msg.requestId, [
+      fetchObject(4, 0),
+      fetchObject(5, 1),
+    ]);
+    s.close();
+    expect(await collect(sub.fill!)).toEqual([
+      expect.objectContaining({ groupId: 4, objectId: 0 }),
+      gapRecord([4, 1], [5, 0]),
+      expect.objectContaining({ groupId: 5, objectId: 1 }),
+    ]);
+  });
+
+  it("ends the fill without records when the range is empty", async () => {
+    const { session, server } = await connect();
+    const { sub } = await subscribe(session, server, { fill: {} });
+    await expect(sub.fill!.done).resolves.toBeUndefined();
+    expect(await collect(sub.fill!)).toEqual([]);
+  });
+
+  it("cancels the fill stream on unsubscribe", async () => {
+    const { session, server } = await connect();
+    const { sub, msg } = await subscribe(
+      session,
+      server,
+      { fill: {} },
+      { parameters: { largestObject: { group: 0, object: 3 } } },
+    );
+    const s = openFetchStream(server, msg.requestId, [fetchObject(0, 0)]);
+    await new Promise((r) => setTimeout(r, 0));
+    await sub.unsubscribe();
+    expect(streamErrorCode(await s.cancelled)).toBe(StreamErrorCode.Cancelled);
+    await expect(sub.fill!.done).resolves.toBeUndefined();
+  });
+
+  it("keeps the subscription when the fill stream is reset", async () => {
+    const { session, server } = await connect();
+    const { sub, msg } = await subscribe(
+      session,
+      server,
+      { fill: {} },
+      { parameters: { largestObject: { group: 0, object: 3 } } },
+    );
+    const fill = openFetchStream(server, msg.requestId, [fetchObject(0, 0)]);
+    expect((await sub.fill!.readable.getReader().read()).value?.type).toBe(
+      "object",
+    );
+    fill.reset();
+    await expect(sub.fill!.done).rejects.toThrow("was reset");
+    const s = server.openStream();
+    s.push(subgroupHeader());
+    s.push(subgroupObjects(0, [bytes("x")]));
+    expect((await sub.readable.getReader().read()).value).toMatchObject({
+      payload: bytes("x"),
+    });
   });
 });
