@@ -13,10 +13,12 @@ import type { MessageParameters } from "./parameters";
 import {
   readFullTrackName,
   readReasonPhrase,
+  readTrackNamespace,
   writeFullTrackName,
   writeReasonPhrase,
+  writeTrackNamespace,
 } from "./primitives";
-import type { FullTrackName } from "./primitives";
+import type { FullTrackName, TrackNamespace } from "./primitives";
 import type { varint } from "./vi64";
 
 // REQUEST_ERROR codes (§16.12.2).
@@ -120,6 +122,28 @@ const REQUEST_OK_PARAMETERS: ReadonlySet<ParameterType> = new Set([
   ParameterType.LargestObject,
 ]);
 
+// Parameters of a PUBLISH_OK or PUBLISH_NAMESPACE_OK (§9.3).
+export const PUBLISH_OK_PARAMETERS: ReadonlySet<ParameterType> = new Set([
+  ParameterType.Expires,
+]);
+
+// Parameters of a REQUEST_UPDATE for a subscription (§9.5).
+export const SUBSCRIPTION_UPDATE_PARAMETERS: ReadonlySet<ParameterType> =
+  new Set([
+    ParameterType.ObjectDeliveryTimeout,
+    ParameterType.AuthorizationToken,
+    ParameterType.SubgroupDeliveryTimeout,
+    ParameterType.Paused,
+    ParameterType.SubscriberPriority,
+    ParameterType.LocationFilter,
+    ParameterType.FillParameters,
+    ParameterType.SubgroupFilter,
+    ParameterType.ObjectIdFilter,
+    ParameterType.PriorityFilter,
+    ParameterType.ObjectPropertyFilter,
+    ParameterType.NewGroupRequest,
+  ]);
+
 const PUBLISH_STATE_NOTIFY_PARAMETERS: ReadonlySet<ParameterType> = new Set([
   ParameterType.LargestObject,
   ParameterType.Paused,
@@ -209,10 +233,13 @@ export function encodeRequestUpdate(
   );
 }
 
-export function parseRequestUpdate(body: Uint8Array): RequestUpdate {
+export function parseRequestUpdate(
+  body: Uint8Array,
+  allowed: ReadonlySet<ParameterType> = REQUEST_UPDATE_PARAMETERS,
+): RequestUpdate {
   return parseBody(body, (r) => ({
     requestId: r.readVi64(),
-    parameters: readMessageParameters(r, REQUEST_UPDATE_PARAMETERS),
+    parameters: readMessageParameters(r, allowed),
   }));
 }
 
@@ -229,9 +256,12 @@ export function encodeRequestOk(m: RequestOk): Uint8Array {
   });
 }
 
-export function parseRequestOk(body: Uint8Array): RequestOk {
+export function parseRequestOk(
+  body: Uint8Array,
+  allowed: ReadonlySet<ParameterType> = REQUEST_OK_PARAMETERS,
+): RequestOk {
   return parseBody(body, (r) => ({
-    parameters: readMessageParameters(r, REQUEST_OK_PARAMETERS),
+    parameters: readMessageParameters(r, allowed),
     trackProperties: readKeyValuePairs(r),
   }));
 }
@@ -430,14 +460,18 @@ const PUBLISH_PARAMETERS: ReadonlySet<ParameterType> = new Set([
   ParameterType.SubscribeTracksId,
 ]);
 
-export function encodePublish(m: Publish): Uint8Array {
-  return encodeControlMessage(ControlMessageType.Publish, (w) => {
-    w.writeVi64(m.requestId);
-    writeFullTrackName(w, m.track);
-    w.writeVi64(m.trackAlias);
-    writeMessageParameters(w, m.parameters);
-    writeKeyValuePairs(w, m.trackProperties);
-  });
+export function encodePublish(m: Publish, maxSize?: number): Uint8Array {
+  return encodeControlMessage(
+    ControlMessageType.Publish,
+    (w) => {
+      w.writeVi64(m.requestId);
+      writeFullTrackName(w, m.track);
+      w.writeVi64(m.trackAlias);
+      writeMessageParameters(w, m.parameters);
+      writeKeyValuePairs(w, m.trackProperties);
+    },
+    maxSize,
+  );
 }
 
 export function parsePublish(body: Uint8Array): Publish {
@@ -447,5 +481,39 @@ export function parsePublish(body: Uint8Array): Publish {
     trackAlias: r.readVi64(),
     parameters: readMessageParameters(r, PUBLISH_PARAMETERS),
     trackProperties: readKeyValuePairs(r),
+  }));
+}
+
+// PUBLISH_NAMESPACE (§9.13).
+export interface PublishNamespace {
+  requestId: varint;
+  trackNamespacePrefix: TrackNamespace;
+  parameters: MessageParameters;
+}
+
+const PUBLISH_NAMESPACE_PARAMETERS: ReadonlySet<ParameterType> = new Set([
+  ParameterType.AuthorizationToken,
+]);
+
+export function encodePublishNamespace(
+  m: PublishNamespace,
+  maxSize?: number,
+): Uint8Array {
+  return encodeControlMessage(
+    ControlMessageType.PublishNamespace,
+    (w) => {
+      w.writeVi64(m.requestId);
+      writeTrackNamespace(w, m.trackNamespacePrefix);
+      writeMessageParameters(w, m.parameters);
+    },
+    maxSize,
+  );
+}
+
+export function parsePublishNamespace(body: Uint8Array): PublishNamespace {
+  return parseBody(body, (r) => ({
+    requestId: r.readVi64(),
+    trackNamespacePrefix: readTrackNamespace(r),
+    parameters: readMessageParameters(r, PUBLISH_NAMESPACE_PARAMETERS),
   }));
 }
