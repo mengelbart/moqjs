@@ -17,7 +17,12 @@ import {
 } from "./errors";
 import { TrackFetch, fetchRange } from "./fetch";
 import type { Fetch, FetchContext, FetchOptions, FillOptions } from "./fetch";
-import { noopLogger, sanitize } from "./logger";
+import {
+  formatGoAwayUri,
+  formatUrlOrigin,
+  noopLogger,
+  sanitize,
+} from "./logger";
 import type { Logger } from "./logger";
 import type { OutgoingTrack, TrackOptions } from "./published_track";
 import { Publisher } from "./publisher";
@@ -502,7 +507,7 @@ export class Session {
         }),
       );
     }
-    logger.info(`connecting to ${String(url)}`);
+    logger.info(`connecting to ${formatUrlOrigin(url)}`);
     const conn: Transport = new WebTransport(url, wtOptions);
     let session: Session | undefined;
     try {
@@ -1020,7 +1025,7 @@ export class Session {
           receivedGoAway = true;
           const m = parseGoAway(frame.body);
           this.logger.info(
-            `received GOAWAY on request ${sub.requestId} to ${sanitize(m.newSessionUri)} with timeout ${m.timeout} ms`,
+            `received GOAWAY on request ${sub.requestId} to ${formatGoAwayUri(m.newSessionUri)} with timeout ${m.timeout} ms`,
           );
           try {
             options.ongoaway?.(m.newSessionUri, m.timeout);
@@ -1158,7 +1163,7 @@ export class Session {
           receivedGoAway = true;
           const m = parseGoAway(frame.body);
           this.logger.info(
-            `received GOAWAY on request ${f.requestId} to ${sanitize(m.newSessionUri)} with timeout ${m.timeout} ms`,
+            `received GOAWAY on request ${f.requestId} to ${formatGoAwayUri(m.newSessionUri)} with timeout ${m.timeout} ms`,
           );
           try {
             options.ongoaway?.(m.newSessionUri, m.timeout);
@@ -1249,7 +1254,7 @@ export class Session {
           receivedGoAway = true;
           const m = parseGoAway(frame.body);
           this.logger.info(
-            `received GOAWAY on request ${requestId} to ${sanitize(m.newSessionUri)} with timeout ${m.timeout} ms`,
+            `received GOAWAY on request ${requestId} to ${formatGoAwayUri(m.newSessionUri)} with timeout ${m.timeout} ms`,
           );
           break;
         }
@@ -1644,7 +1649,7 @@ export class Session {
     this.receivedGoAway = true;
     const m = parseGoAway(frame.body);
     this.logger.info(
-      `received GOAWAY to ${sanitize(m.newSessionUri)} with timeout ${m.timeout} ms`,
+      `received GOAWAY to ${formatGoAwayUri(m.newSessionUri)} with timeout ${m.timeout} ms`,
     );
     if (!this.ongoaway) {
       this.close(SessionErrorCode.NoError, "going away");

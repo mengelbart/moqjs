@@ -1,6 +1,6 @@
 import { MoqError, PublishError } from "./errors";
 import type { SessionClosedError } from "./errors";
-import { sanitize } from "./logger";
+import { formatGoAwayUri, sanitize } from "./logger";
 import type { Logger } from "./logger";
 import {
   DEFAULT_SUBSCRIBER_PRIORITY,
@@ -620,7 +620,7 @@ export class Publisher {
           receivedGoAway = true;
           const m = parseGoAway(frame.body);
           this.ctx.logger.info(
-            `received GOAWAY on request ${sub.requestId} to ${sanitize(m.newSessionUri)} with timeout ${m.timeout} ms`,
+            `received GOAWAY on request ${sub.requestId} to ${formatGoAwayUri(m.newSessionUri)} with timeout ${m.timeout} ms`,
           );
           try {
             publish.ongoaway?.(m.newSessionUri, m.timeout);
@@ -785,7 +785,7 @@ export class Publisher {
           receivedGoAway = true;
           const m = parseGoAway(frame.body);
           this.ctx.logger.info(
-            `received GOAWAY on request ${requestId} to ${sanitize(m.newSessionUri)} with timeout ${m.timeout} ms`,
+            `received GOAWAY on request ${requestId} to ${formatGoAwayUri(m.newSessionUri)} with timeout ${m.timeout} ms`,
           );
           try {
             options.ongoaway?.(m.newSessionUri, m.timeout);

@@ -33,3 +33,19 @@ export function sanitize(
   );
   return truncated ? `${escaped}...(${s.length} chars)` : escaped;
 }
+
+export function formatUrlOrigin(url: string | URL): string {
+  try {
+    const { origin } = new URL(url);
+    if (origin !== "null") {
+      return sanitize(origin);
+    }
+  } catch {
+    // The URL may be relative or malformed.
+  }
+  return "(origin unavailable)";
+}
+
+export function formatGoAwayUri(uri: string): string {
+  return uri === "" ? "(current URI)" : formatUrlOrigin(uri);
+}

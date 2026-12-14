@@ -493,6 +493,20 @@ async function expectClosedWith(session: Session, code: number) {
 }
 
 describe("Session setup", () => {
+  it("logs only the connection origin", async () => {
+    const logger = recordingLogger();
+    const url = new URL("https://example.com:8443/private?token=secret");
+    const pending = Session.connect(url, { logger });
+    const server = new FakeServer(transports[0]!);
+    await server.acceptSetup();
+    await pending;
+
+    expect(
+      logger.lines.filter((line) => line.startsWith("connecting to")),
+    ).toEqual(["connecting to https://example.com:8443"]);
+    expect(transports[0]!.url).toBe(url.href);
+  });
+
   it("exchanges SETUP on unidirectional control streams", async () => {
     const pending = Session.connect(SERVER_URL);
     const server = new FakeServer(transports[0]!);
@@ -799,15 +813,18 @@ describe("Session control stream", () => {
     });
   });
 
-  it("calls ongoaway with the new session URI and timeout", async () => {
+  it("passes the full GOAWAY URI to the callback and logs only its origin", async () => {
+    const logger = recordingLogger();
     const ongoaway = vi.fn();
-    const { session, server } = await connect({ ongoaway });
-    server.sendControl(
-      encodeGoAway({ newSessionUri: "https://b/moq", timeout: 3000 }),
-    );
+    const { session, server } = await connect({ logger, ongoaway });
+    const newSessionUri = "https://user:pass@b/moq?token=secret#fragment";
+    server.sendControl(encodeGoAway({ newSessionUri, timeout: 3000 }));
     await vi.waitFor(() =>
-      expect(ongoaway).toHaveBeenCalledWith("https://b/moq", 3000),
+      expect(ongoaway).toHaveBeenCalledWith(newSessionUri, 3000),
     );
+    expect(logger.lines.filter((line) => line.includes("GOAWAY"))).toEqual([
+      "received GOAWAY to https://b with timeout 3000 ms",
+    ]);
     expect(server.transport.closeInfo).toBeUndefined();
     await expect(session.subscribe(["ns"], "track")).rejects.toThrow(
       "going away",
@@ -836,12 +853,16 @@ describe("Session control stream", () => {
   });
 
   it("closes the session on GOAWAY without a handler", async () => {
-    const { session, server } = await connect();
+    const logger = recordingLogger();
+    const { session, server } = await connect({ logger });
     server.sendControl(encodeGoAway({ newSessionUri: "", timeout: 0 }));
     await expect(session.closed).resolves.toEqual({
       code: 0,
       reason: "going away",
     });
+    expect(logger.lines).toContain(
+      "received GOAWAY to (current URI) with timeout 0 ms",
+    );
   });
 });
 
