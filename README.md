@@ -205,7 +205,7 @@ group.write({ objectId: 1, payload: delta });
 group.close();
 track.sendDatagram({ groupId: 1, objectId: 0, payload: audio });
 
-await track.close(); // PUBLISH_DONE to all subscribers
+await track.close(); // PUBLISH_DONE to established subscribers
 ns.withdraw();
 ```
 
@@ -235,8 +235,9 @@ trackName)` handler returns a track created with `createTrack`. Options set
 - `track.publish(options?)` sends `PUBLISH` and resolves with a
   `Publication` after `PUBLISH_OK`. Objects are sent from the next object on.
   `publication.stop(statusCode?, reason?)` sends `PUBLISH_DONE`.
-- `track.close(statusCode?, reason?)` closes all streams and ends all
-  subscriptions with `PUBLISH_DONE` (default `TRACK_ENDED`).
+- `track.close(statusCode?, reason?)` closes data streams and ends established
+  subscriptions with `PUBLISH_DONE` (default `TRACK_ENDED`). It cancels pending
+  publications, and their `publish()` promises reject.
 - `session.publishNamespace(prefix, options?)` sends `PUBLISH_NAMESPACE` and
   resolves with a `PublishedNamespace` after `REQUEST_OK`. `withdraw()`
   cancels the request, `done` rejects if the subscriber cancels it.
