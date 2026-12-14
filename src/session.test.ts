@@ -2287,6 +2287,51 @@ describe("Session data plane", () => {
     });
   });
 
+  it("drops datagrams for a full subscription and resumes when there is room", async () => {
+    const { session, server } = await connect();
+    const { sub } = await subscribe(session, server);
+    const { sub: other } = await subscribe(
+      session,
+      server,
+      {},
+      { trackAlias: 8 },
+    );
+    const sendDatagram = (trackAlias: number, objectId: number) => {
+      server.transport.dgrams.push(
+        encodeObjectDatagram({
+          trackAlias,
+          groupId: 0,
+          objectId,
+          properties: [],
+          status: ObjectStatusCode.Normal,
+          payload: bytes("d"),
+          endOfGroup: false,
+        }),
+      );
+    };
+
+    const queueCapacity = 16;
+    for (let objectId = 0; objectId <= queueCapacity; objectId++) {
+      sendDatagram(7, objectId);
+    }
+    // The other subscription receives its datagram after the overflow is handled.
+    sendDatagram(8, 0);
+    expect(await other.readable.getReader().read()).toMatchObject({
+      value: { objectId: 0 },
+    });
+
+    const reader = sub.readable.getReader();
+    expect(await reader.read()).toMatchObject({ value: { objectId: 0 } });
+    const nextObjectId = queueCapacity + 1;
+    sendDatagram(7, nextObjectId);
+    for (let objectId = 1; objectId < queueCapacity; objectId++) {
+      expect(await reader.read()).toMatchObject({ value: { objectId } });
+    }
+    expect(await reader.read()).toMatchObject({
+      value: { objectId: nextObjectId },
+    });
+  });
+
   it("drops padding and datagrams for unknown aliases", async () => {
     const { session, server } = await connect();
     const { sub } = await subscribe(session, server);
