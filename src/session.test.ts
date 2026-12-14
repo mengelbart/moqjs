@@ -444,6 +444,59 @@ function streamErrorCode(reason: unknown): unknown {
     : reason;
 }
 
+describe("request stream cancellation", () => {
+  const requests = {
+    subscribe: (session, signal) =>
+      session.subscribe(["ns"], "track", { signal }),
+    fetch: (session, signal) => session.fetch(["ns"], "track", { signal }),
+    trackStatus: (session, signal) =>
+      session.trackStatus(["ns"], "track", { signal }),
+    subscribeNamespace: (session, signal) =>
+      session.subscribeNamespace(["ns"], { signal }),
+    subscribeTracks: (session, signal) =>
+      session.subscribeTracks(["ns"], { signal }),
+    publish: (session, signal) =>
+      session.createTrack(["ns"], "track").publish({ signal }),
+    publishNamespace: (session, signal) =>
+      session.publishNamespace(["ns"], { signal }),
+  } satisfies Record<
+    string,
+    (session: Session, signal: AbortSignal) => Promise<unknown>
+  >;
+
+  it.each(Object.entries(requests))(
+    "%s rejects before the stream opens and cancels the late stream",
+    async (_name, startRequest) => {
+      const { session, server } = await connect();
+      const bidi = new FakeBidi(server.transport);
+      const write = vi.spyOn(bidi.toServer, "push");
+      let open!: (stream: BidirectionalStream) => void;
+      const opening = new Promise<BidirectionalStream>((resolve) => {
+        open = resolve;
+      });
+      const createStream = vi
+        .spyOn(server.transport, "createBidirectionalStream")
+        .mockReturnValueOnce(opening);
+      const controller = new AbortController();
+      const reason = new Error("request aborted");
+
+      const pending = startRequest(session, controller.signal);
+      expect(createStream).toHaveBeenCalledOnce();
+      controller.abort(reason);
+      await expect(pending).rejects.toBe(reason);
+      open(bidi.client);
+
+      expect(streamErrorCode(await bidi.aborted)).toBe(
+        StreamErrorCode.Cancelled,
+      );
+      expect(streamErrorCode(await bidi.stopSending)).toBe(
+        StreamErrorCode.Cancelled,
+      );
+      expect(write).not.toHaveBeenCalled();
+    },
+  );
+});
+
 function recordingLogger(): Logger & { lines: string[] } {
   const lines: string[] = [];
   const log = (m: string) => {

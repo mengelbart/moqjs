@@ -1,3 +1,4 @@
+import { abortReason } from "./abort";
 import { MoqError, PublishError } from "./errors";
 import type { SessionClosedError } from "./errors";
 import { formatGoAwayUri, sanitize } from "./logger";
@@ -16,7 +17,7 @@ import type {
   TrackOptions,
 } from "./published_track";
 import { RequestStream } from "./request_stream";
-import type { BidirectionalStream, Transport } from "./webtransport";
+import type { Transport } from "./webtransport";
 import { ControlMessageType, parseGoAway } from "./wire/control";
 import { SessionErrorCode, WireError } from "./wire/errors";
 import type { ControlMessageFrame } from "./wire/framing";
@@ -76,7 +77,7 @@ export interface PublisherContext {
   // Records a Request ID from the peer, throws INVALID_REQUEST_ID if invalid.
   checkPeerRequestId(id: varint): void;
   maxControlMessageSize(): number;
-  closeError(): SessionClosedError | undefined;
+  closeError: () => SessionClosedError | undefined;
   goingAway(): boolean;
   // Closes the session after pending transport events.
   fail(err: unknown): void;
@@ -117,12 +118,6 @@ function unexpected(type: varint, where: string): WireError {
     SessionErrorCode.UnexpectedMessage,
     `unexpected message type ${type} ${where}`,
   );
-}
-
-function abortReason(signal: AbortSignal): Error {
-  return signal.reason instanceof Error
-    ? signal.reason
-    : new DOMException("aborted", "AbortError");
 }
 
 // Range filters are rejected, the client does not send MAX_FILTER_RANGES
@@ -334,7 +329,8 @@ export class Publisher {
     track: LocalTrack,
     options: PublishOptions,
   ): Promise<Publication> {
-    this.checkCanRequest(options.signal);
+    const signal = options.signal;
+    this.checkCanRequest(signal);
     const requestId = this.ctx.nextRequestId();
     const trackAlias = this.nextTrackAlias++;
     const largest = track.largestObject;
@@ -349,7 +345,12 @@ export class Publisher {
       },
       this.ctx.maxControlMessageSize(),
     );
-    const request = await this.openRequest();
+    const request = await RequestStream.open(
+      this.ctx.conn,
+      this.ctx.closeError,
+      signal,
+    );
+    request.checkOpen(this.ctx.closeError(), signal);
     if (track.isClosed) {
       request.cancel(StreamErrorCode.Cancelled);
       throw new MoqError("track is closed");
@@ -372,7 +373,6 @@ export class Publisher {
       );
     this.watch(sub);
     this.readSubscription(sub, options).catch((err) => this.ctx.fail(err));
-    const signal = options.signal;
     if (signal) {
       const onAbort = () =>
         sub.cancel(StreamErrorCode.Cancelled, abortReason(signal));
@@ -394,7 +394,8 @@ export class Publisher {
     prefix: TrackNamespace,
     options: PublishNamespaceOptions,
   ): Promise<PublishedNamespace> {
-    this.checkCanRequest(options.signal);
+    const signal = options.signal;
+    this.checkCanRequest(signal);
     if (isSessionNamespace(prefix)) {
       throw new MoqError("the .session namespace is reserved");
     }
@@ -403,7 +404,12 @@ export class Publisher {
       { requestId, trackNamespacePrefix: prefix, parameters: {} },
       this.ctx.maxControlMessageSize(),
     );
-    const request = await this.openRequest();
+    const request = await RequestStream.open(
+      this.ctx.conn,
+      this.ctx.closeError,
+      signal,
+    );
+    request.checkOpen(this.ctx.closeError(), signal);
     const ns = new NamespaceRequest(prefix, request, (n) =>
       this.namespaces.delete(n),
     );
@@ -436,7 +442,6 @@ export class Publisher {
     this.readNamespace(ns, requestId, options).catch((err) =>
       this.ctx.fail(err),
     );
-    const signal = options.signal;
     if (signal) {
       const onAbort = () => {
         request.cancel(StreamErrorCode.Cancelled);
@@ -486,22 +491,6 @@ export class Publisher {
     if (this.ctx.goingAway()) {
       throw new MoqError("session is going away");
     }
-  }
-
-  private async openRequest(): Promise<RequestStream> {
-    let stream: BidirectionalStream;
-    try {
-      stream = await this.ctx.conn.createBidirectionalStream();
-    } catch (err) {
-      throw this.ctx.closeError() ?? err;
-    }
-    const request = new RequestStream(stream);
-    const closeError = this.ctx.closeError();
-    if (closeError) {
-      request.cancel(StreamErrorCode.SessionClosed);
-      throw closeError;
-    }
-    return request;
   }
 
   private lookup(name: FullTrackName): LocalTrack | undefined {
