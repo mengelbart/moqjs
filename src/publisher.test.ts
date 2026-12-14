@@ -953,6 +953,48 @@ describe("Session publisher REQUEST_UPDATE", () => {
 });
 
 describe("Session PUBLISH", () => {
+  it("cancels the request stream without sending PUBLISH if the track closes while it opens", async () => {
+    const { session } = await connect();
+    const track = session.createTrack(["ns"], "track");
+    const bidi = new FakeBidi();
+    const write = vi.spyOn(bidi.toServer, "push");
+    let open!: (stream: BidirectionalStream) => void;
+    const stream = new Promise<BidirectionalStream>((resolve) => {
+      open = resolve;
+    });
+    const createStream = vi
+      .spyOn(transports[0]!, "createBidirectionalStream")
+      .mockReturnValueOnce(stream);
+
+    const pending = track.publish();
+    expect(createStream).toHaveBeenCalledOnce();
+    await track.close();
+    open(bidi.client);
+
+    await expect(pending).rejects.toThrow("track is closed");
+    expect(write).not.toHaveBeenCalled();
+    expect(streamErrorCode(await bidi.aborted)).toBe(StreamErrorCode.Cancelled);
+    expect(streamErrorCode(await bidi.stopSending)).toBe(
+      StreamErrorCode.Cancelled,
+    );
+    expect(track.subscriberCount).toBe(0);
+  });
+
+  it("rejects a pending publication if the track closes before PUBLISH_OK is processed", async () => {
+    const { session, server } = await connect();
+    const track = session.createTrack(["ns"], "track");
+    const pending = track.publish();
+    const bidi = await server.acceptRequest();
+    await bidi.expect(ControlMessageType.Publish);
+
+    bidi.send(encodeRequestOk({ parameters: {}, trackProperties: [] }));
+    await track.close();
+
+    await expect(pending).rejects.toThrow("track is closed");
+    expect(streamErrorCode(await bidi.aborted)).toBe(StreamErrorCode.Cancelled);
+    expect(track.subscriberCount).toBe(0);
+  });
+
   it("publishes a track and sends objects after PUBLISH_OK", async () => {
     const { session, server } = await connect();
     const track = session.createTrack(["ns"], "track", {

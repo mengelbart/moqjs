@@ -350,6 +350,10 @@ export class Publisher {
       this.ctx.maxControlMessageSize(),
     );
     const request = await this.openRequest();
+    if (track.isClosed) {
+      request.cancel(StreamErrorCode.Cancelled);
+      throw new MoqError("track is closed");
+    }
     const sub = new OutgoingSubscription(requestId, trackAlias, request, track);
     track.subscriptions.add(sub);
     this.ctx.logger.debug(

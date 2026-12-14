@@ -124,7 +124,8 @@ export interface OutgoingTrack {
   // Initiates a subscription with PUBLISH (§9.8). Resolves after PUBLISH_OK,
   // rejects with PublishError on REQUEST_ERROR.
   publish(options?: PublishOptions): Promise<Publication>;
-  // Ends all subscriptions with PUBLISH_DONE and rejects new SUBSCRIBEs.
+  // Ends established subscriptions with PUBLISH_DONE and rejects new SUBSCRIBEs.
+  // Cancels pending publications and rejects their publish() promises.
   close(statusCode?: varint, reason?: string): Promise<void>;
 }
 
@@ -661,6 +662,10 @@ export class LocalTrack implements OutgoingTrack {
     return n;
   }
 
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   openSubgroup(groupId: varint, options: SubgroupOptions = {}): SubgroupWriter {
     if (this.closed) {
       throw new MoqError("track is closed");
@@ -726,7 +731,16 @@ export class LocalTrack implements OutgoingTrack {
       subgroup.close();
     }
     await Promise.all(
-      [...this.subscriptions].map((s) => s.finish(statusCode, reason)),
+      [...this.subscriptions].map(async (sub) => {
+        if (sub.isEstablished) {
+          await sub.finish(statusCode, reason);
+        } else {
+          sub.cancel(
+            StreamErrorCode.Cancelled,
+            new MoqError("track is closed"),
+          );
+        }
+      }),
     );
   }
 
