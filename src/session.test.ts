@@ -2155,7 +2155,7 @@ describe("Session data plane", () => {
     await s.cancelled;
   });
 
-  it("cancels an open stream after unsubscribe", async () => {
+  it("cancels an idle subgroup stream after unsubscribe", async () => {
     const { session, server } = await connect();
     const { sub } = await subscribe(session, server);
     const s = server.openStream();
@@ -2165,21 +2165,47 @@ describe("Session data plane", () => {
     await reader.read();
     reader.releaseLock();
     await sub.unsubscribe();
-    s.push(subgroupObjects(1, [bytes("b")]));
-    await s.cancelled;
+    expect(streamErrorCode(await s.cancelled)).toBe(StreamErrorCode.Cancelled);
   });
 
-  it("delivers to every subscription sharing the alias", async () => {
+  it("keeps a shared subgroup stream open until its last subscription ends", async () => {
     const { session, server } = await connect();
     const a = await subscribe(session, server);
     const b = await subscribe(session, server);
     const s = server.openStream();
     s.push(subgroupHeader());
     s.push(subgroupObjects(0, [bytes("x")]));
-    for (const { sub } of [a, b]) {
-      const { value } = await sub.readable.getReader().read();
-      expect(value?.payload).toEqual(bytes("x"));
-    }
+    const aReader = a.sub.readable.getReader();
+    const bReader = b.sub.readable.getReader();
+    expect((await aReader.read()).value?.payload).toEqual(bytes("x"));
+    expect((await bReader.read()).value?.payload).toEqual(bytes("x"));
+
+    await a.sub.unsubscribe();
+    s.push(subgroupObjects(1, [bytes("y")]));
+    expect((await bReader.read()).value?.payload).toEqual(bytes("y"));
+
+    await bReader.cancel();
+    expect(streamErrorCode(await s.cancelled)).toBe(StreamErrorCode.Cancelled);
+  });
+
+  it("cancels a partial subgroup object when the PUBLISH_DONE drain times out", async () => {
+    const { session, server } = await connect();
+    const { sub, request } = await subscribe(session, server);
+    const s = server.openStream();
+    s.push(subgroupHeader());
+    s.push(subgroupObjects(0, [bytes("x")]));
+    await sub.readable.getReader().read();
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    s.push(subgroupObjects(1, [bytes("abc")]).subarray(0, 3));
+    request.send(
+      encodePublishDone({ statusCode: 2, streamCount: 1, reason: "" }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(PUBLISH_DONE_TIMEOUT_MS + 1);
+    await expect(sub.done).resolves.toMatchObject({ streamCount: 1 });
+    expect(streamErrorCode(await s.cancelled)).toBe(StreamErrorCode.Cancelled);
+    expect(server.transport.closeInfo).toBeUndefined();
   });
 
   it("closes with TRUNCATED_OBJECT on FIN inside an object", async () => {
