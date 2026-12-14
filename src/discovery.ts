@@ -1,6 +1,6 @@
 import { MoqError, SubscribeError } from "./errors";
 import type { SessionClosedError } from "./errors";
-import { sanitize } from "./logger";
+import { formatGoAwayUri } from "./logger";
 import type { Logger } from "./logger";
 import type { RequestStream } from "./request_stream";
 import type { Subscription, TrackSubscription } from "./subscription";
@@ -309,7 +309,7 @@ export abstract class DiscoveryRequestBase<E> implements DiscoveryRequest<E> {
           receivedGoAway = true;
           const m = parseGoAway(frame.body);
           this.ctx.logger.info(
-            `received GOAWAY on request ${this.requestId} to ${sanitize(m.newSessionUri)} with timeout ${m.timeout} ms`,
+            `received GOAWAY on request ${this.requestId} to ${formatGoAwayUri(m.newSessionUri)} with timeout ${m.timeout} ms`,
           );
           try {
             ongoaway?.(m.newSessionUri, m.timeout);
