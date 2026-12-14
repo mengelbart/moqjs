@@ -588,6 +588,13 @@ export class Session {
       this.subscriptionContext,
     );
     this.subscriptions.add(sub);
+    if (signal) {
+      const onAbort = () => sub.cancel(abortReason(signal));
+      signal.addEventListener("abort", onAbort, { once: true });
+      sub.done
+        .catch(() => {})
+        .finally(() => signal.removeEventListener("abort", onAbort));
+    }
     if (options.fill) {
       this.startFill(sub, options);
     }
@@ -607,18 +614,6 @@ export class Session {
     this.runSubscription(sub, track, options).catch((err) =>
       this.afterTransportEvents(() => this.fail(err)),
     );
-
-    if (signal) {
-      const onAbort = () => sub.cancel(abortReason(signal));
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener("abort", onAbort, { once: true });
-        sub.done
-          .catch(() => {})
-          .finally(() => signal.removeEventListener("abort", onAbort));
-      }
-    }
     await sub.ready;
     return sub;
   }
@@ -664,6 +659,13 @@ export class Session {
       this.fetchContext,
     );
     this.fetches.set(requestId, f);
+    if (signal) {
+      const onAbort = () => f.abort(abortReason(signal));
+      signal.addEventListener("abort", onAbort, { once: true });
+      f.done
+        .catch(() => {})
+        .finally(() => signal.removeEventListener("abort", onAbort));
+    }
     this.logger.debug(
       `fetching from ${formatTrack(track)} with request ${requestId}`,
     );
@@ -680,18 +682,6 @@ export class Session {
     this.runFetch(f, options).catch((err) =>
       this.afterTransportEvents(() => this.fail(err)),
     );
-
-    if (signal) {
-      const onAbort = () => f.abort(abortReason(signal));
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener("abort", onAbort, { once: true });
-        f.done
-          .catch(() => {})
-          .finally(() => signal.removeEventListener("abort", onAbort));
-      }
-    }
     await f.ready;
     return f;
   }
@@ -732,20 +722,16 @@ export class Session {
       signal,
     );
     request.checkOpen(this.getCloseError(), signal);
-    this.logger.debug(
-      `requesting status of ${formatTrack(track)} with request ${requestId}`,
-    );
 
     return new Promise<TrackStatus>((resolve, reject) => {
       const onAbort = () => {
         request.cancel(StreamErrorCode.Cancelled);
         reject(abortReason(signal!));
       };
-      if (signal?.aborted) {
-        onAbort();
-        return;
-      }
       signal?.addEventListener("abort", onAbort, { once: true });
+      this.logger.debug(
+        `requesting status of ${formatTrack(track)} with request ${requestId}`,
+      );
       const fail = (err: Error) =>
         this.afterTransportEvents(() => reject(this.closeError ?? err));
       request
@@ -830,6 +816,13 @@ export class Session {
     request.checkOpen(this.getCloseError(), signal);
     const req = new Request(requestId, ns, request, this.discoveryContext);
     this.discoveries.set(requestId, req);
+    if (signal) {
+      const onAbort = () => req.cancel(abortReason(signal));
+      signal.addEventListener("abort", onAbort, { once: true });
+      req.done
+        .catch(() => {})
+        .finally(() => signal.removeEventListener("abort", onAbort));
+    }
     this.logger.debug(
       `sending request ${requestId} for namespace prefix ${formatTrack({ namespace: ns, name: new Uint8Array() })}`,
     );
@@ -846,18 +839,6 @@ export class Session {
     req
       .run(options.ongoaway)
       .catch((err) => this.afterTransportEvents(() => this.fail(err)));
-
-    if (signal) {
-      const onAbort = () => req.cancel(abortReason(signal));
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener("abort", onAbort, { once: true });
-        req.done
-          .catch(() => {})
-          .finally(() => signal.removeEventListener("abort", onAbort));
-      }
-    }
     await req.ready;
     return req;
   }

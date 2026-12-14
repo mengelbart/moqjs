@@ -27,11 +27,7 @@ export class RequestStream {
       stream = await abortable(
         conn.createBidirectionalStream(),
         signal,
-        (late) => {
-          const reason = streamError(StreamErrorCode.Cancelled);
-          late.writable.abort(reason).catch(() => {});
-          late.readable.cancel(reason).catch(() => {});
-        },
+        (late) => new RequestStream(late).cancel(StreamErrorCode.Cancelled),
       );
     } catch (err) {
       throw closeError() ?? err;

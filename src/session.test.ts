@@ -495,6 +495,76 @@ describe("request stream cancellation", () => {
       expect(write).not.toHaveBeenCalled();
     },
   );
+
+  it("cancels the late stream if the session closes while it opens", async () => {
+    const { session, server } = await connect();
+    const bidi = new FakeBidi(server.transport);
+    const write = vi.spyOn(bidi.toServer, "push");
+    let open!: (stream: BidirectionalStream) => void;
+    vi.spyOn(server.transport, "createBidirectionalStream").mockReturnValueOnce(
+      new Promise<BidirectionalStream>((resolve) => {
+        open = resolve;
+      }),
+    );
+
+    const pending = session.subscribe(["ns"], "track");
+    session.close();
+    open(bidi.client);
+
+    await expect(pending).rejects.toBeInstanceOf(SessionClosedError);
+    expect(streamErrorCode(await bidi.aborted)).toBe(
+      StreamErrorCode.SessionClosed,
+    );
+    expect(streamErrorCode(await bidi.stopSending)).toBe(
+      StreamErrorCode.SessionClosed,
+    );
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("handles a stream open failure after the request has already aborted", async () => {
+    const { session, server } = await connect();
+    let failOpen!: (err: Error) => void;
+    vi.spyOn(server.transport, "createBidirectionalStream").mockReturnValueOnce(
+      new Promise<BidirectionalStream>((_resolve, reject) => {
+        failOpen = reject;
+      }),
+    );
+    const controller = new AbortController();
+    const reason = new Error("request aborted");
+    const pending = session.subscribe(["ns"], "track", {
+      signal: controller.signal,
+    });
+
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    failOpen(new Error("stream open failed"));
+    // Let an unhandled rejection surface without attaching to the open promise.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  });
+
+  it("handles an abort fired synchronously by the request logger", async () => {
+    const controller = new AbortController();
+    const reason = new Error("request aborted");
+    const { session, server } = await connect({
+      logger: {
+        ...recordingLogger(),
+        debug: (message) => {
+          if (message.startsWith("requesting status of ")) {
+            controller.abort(reason);
+          }
+        },
+      },
+    });
+
+    await expect(
+      session.trackStatus(["ns"], "track", { signal: controller.signal }),
+    ).rejects.toBe(reason);
+    const bidi = server.transport.bidis[0]!;
+    expect(streamErrorCode(await bidi.aborted)).toBe(StreamErrorCode.Cancelled);
+    expect(streamErrorCode(await bidi.stopSending)).toBe(
+      StreamErrorCode.Cancelled,
+    );
+  });
 });
 
 function recordingLogger(): Logger & { lines: string[] } {

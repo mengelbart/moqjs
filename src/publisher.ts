@@ -357,6 +357,14 @@ export class Publisher {
     }
     const sub = new OutgoingSubscription(requestId, trackAlias, request, track);
     track.subscriptions.add(sub);
+    if (signal) {
+      const onAbort = () =>
+        sub.cancel(StreamErrorCode.Cancelled, abortReason(signal));
+      signal.addEventListener("abort", onAbort, { once: true });
+      sub.done
+        .catch(() => {})
+        .finally(() => signal.removeEventListener("abort", onAbort));
+    }
     this.ctx.logger.debug(
       `publishing ${formatTrack(name)} with request ${requestId} and track alias ${trackAlias}`,
     );
@@ -373,18 +381,6 @@ export class Publisher {
       );
     this.watch(sub);
     this.readSubscription(sub, options).catch((err) => this.ctx.fail(err));
-    if (signal) {
-      const onAbort = () =>
-        sub.cancel(StreamErrorCode.Cancelled, abortReason(signal));
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener("abort", onAbort, { once: true });
-        sub.done
-          .catch(() => {})
-          .finally(() => signal.removeEventListener("abort", onAbort));
-      }
-    }
     await sub.ready;
     return sub;
   }
@@ -414,6 +410,16 @@ export class Publisher {
       this.namespaces.delete(n),
     );
     this.namespaces.add(ns);
+    if (signal) {
+      const onAbort = () => {
+        request.cancel(StreamErrorCode.Cancelled);
+        ns.end(abortReason(signal));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      ns.done
+        .catch(() => {})
+        .finally(() => signal.removeEventListener("abort", onAbort));
+    }
     this.ctx.logger.debug(
       `publishing namespace ${formatTrack({ namespace: prefix, name: new Uint8Array() })} with request ${requestId}`,
     );
@@ -442,20 +448,6 @@ export class Publisher {
     this.readNamespace(ns, requestId, options).catch((err) =>
       this.ctx.fail(err),
     );
-    if (signal) {
-      const onAbort = () => {
-        request.cancel(StreamErrorCode.Cancelled);
-        ns.end(abortReason(signal));
-      };
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener("abort", onAbort, { once: true });
-        ns.done
-          .catch(() => {})
-          .finally(() => signal.removeEventListener("abort", onAbort));
-      }
-    }
     await ns.ready;
     return ns;
   }
