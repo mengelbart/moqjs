@@ -181,6 +181,7 @@ export class TrackSubscription implements Subscription {
   private waiters: (() => void)[] = [];
   private activeStreams = 0;
   private finishedStreams = 0;
+  private streamEndListeners = new Set<() => void>();
   // Set by PUBLISH_DONE while late objects may still arrive.
   private publishDone?: PublishDone;
   private timer?: ReturnType<typeof setTimeout>;
@@ -366,14 +367,20 @@ export class TrackSubscription implements Subscription {
       this.controller.error(err);
     }
     this.wake();
-    this.ctx.remove(this);
+    this.remove();
   }
 
-  streamStarted() {
+  streamStarted(onSubscriptionEnd?: () => void) {
     this.activeStreams++;
+    if (onSubscriptionEnd) {
+      this.streamEndListeners.add(onSubscriptionEnd);
+    }
   }
 
-  streamFinished() {
+  streamFinished(onSubscriptionEnd?: () => void) {
+    if (onSubscriptionEnd) {
+      this.streamEndListeners.delete(onSubscriptionEnd);
+    }
     this.activeStreams--;
     this.finishedStreams++;
     if (this.state === "draining" && this.streamsComplete()) {
@@ -382,16 +389,13 @@ export class TrackSubscription implements Subscription {
   }
 
   // Delivers an object from a stream, waiting while the readable is full.
-  // Returns false if the subscription no longer accepts objects.
-  async push(o: MoqObject): Promise<boolean> {
+  async push(o: MoqObject): Promise<void> {
     while (this.accepting && (this.controller.desiredSize ?? 0) <= 0) {
       await new Promise<void>((resolve) => this.waiters.push(resolve));
     }
-    if (!this.accepting) {
-      return false;
+    if (this.accepting) {
+      this.controller.enqueue(o);
     }
-    this.controller.enqueue(o);
-    return true;
   }
 
   // Delivers an object from a datagram, dropping it if the readable is full.
@@ -425,7 +429,15 @@ export class TrackSubscription implements Subscription {
     this.closeReadable();
     this.resolveDone(d);
     this.rejectUpdates(new MoqError("subscription ended"));
+    this.remove();
+  }
+
+  private remove() {
     this.ctx.remove(this);
+    for (const listener of this.streamEndListeners) {
+      listener();
+    }
+    this.streamEndListeners.clear();
   }
 
   private closeReadable() {

@@ -1285,9 +1285,8 @@ export class Session {
     }
   }
 
-  // Returns the subscriptions accepting objects for alias. Waits briefly for
-  // an alias that is not established yet (§3.1.3.1).
-  private async subscriptionsFor(alias: varint): Promise<TrackSubscription[]> {
+  // Waits briefly for an alias that is not established yet (§3.1.3.1).
+  private async waitForAlias(alias: varint): Promise<void> {
     if (
       !this.closeError &&
       !this.aliases.has(alias) &&
@@ -1308,7 +1307,6 @@ export class Session {
         waiters.add(wake);
       });
     }
-    return (this.aliases.get(alias) ?? []).filter((s) => s.accepting);
   }
 
   private removeSubscription(sub: TrackSubscription) {
@@ -1464,7 +1462,10 @@ export class Session {
       this.logger.debug("subgroup stream ended inside its header", err);
       return;
     }
-    const subs = await this.subscriptionsFor(header.trackAlias);
+    await this.waitForAlias(header.trackAlias);
+    const subs = (this.aliases.get(header.trackAlias) ?? []).filter(
+      (sub) => sub.accepting,
+    );
     if (subs.length === 0) {
       this.logger.debug(
         `dropping subgroup stream for unknown track alias ${header.trackAlias}`,
@@ -1472,17 +1473,23 @@ export class Session {
       await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
       return;
     }
+    let cancelled = false;
+    const onSubscriptionEnd = () => {
+      if (subs.every((sub) => !sub.accepting)) {
+        cancelled = true;
+        void reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
+      }
+    };
     for (const sub of subs) {
-      sub.streamStarted();
+      sub.streamStarted(onSubscriptionEnd);
     }
     const stream = new SubgroupStream(reader, header);
     try {
-      for (;;) {
+      while (!cancelled) {
         const o = await stream.next();
         if (!o) {
           return;
         }
-        let delivered = false;
         for (const sub of subs) {
           const obj: MoqObject = {
             groupId: header.groupId,
@@ -1494,16 +1501,14 @@ export class Session {
             properties: o.properties,
             payload: o.payload,
           };
-          if (await sub.push(obj)) {
-            delivered = true;
-          }
-        }
-        if (!delivered) {
-          await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
-          return;
+          await sub.push(obj);
         }
       }
     } catch (err) {
+      // Local cancellation can interrupt a partially read object.
+      if (cancelled) {
+        return;
+      }
       if (err instanceof WireError) {
         await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
         throw err;
@@ -1514,7 +1519,7 @@ export class Session {
       );
     } finally {
       for (const sub of subs) {
-        sub.streamFinished();
+        sub.streamFinished(onSubscriptionEnd);
       }
     }
   }
