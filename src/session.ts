@@ -367,8 +367,12 @@ export class Session {
   // Aliases whose subscriptions all ended, oldest first.
   private endedAliases = new Set<varint>();
   private subscriptionContext: SubscriptionContext;
-  // Fetches and subscription fills by Request ID.
-  private fetches = new Map<varint, TrackFetch>();
+  // Fetches and subscription fills by Request ID. A fill stays until its
+  // subscription ended too, so that its stream is counted.
+  private fetches = new Map<
+    varint,
+    { fetch: TrackFetch; subscription?: TrackSubscription }
+  >();
   private fetchContext: FetchContext;
   // Open SUBSCRIBE_NAMESPACE and SUBSCRIBE_TRACKS requests by Request ID.
   private discoveries = new Map<varint, NamespaceRequest | TracksRequest>();
@@ -411,7 +415,8 @@ export class Session {
     this.fetchContext = {
       logger: this.logger,
       remove: (f) => {
-        if (this.fetches.get(f.requestId) === f) {
+        const entry = this.fetches.get(f.requestId);
+        if (entry?.fetch === f && (entry.subscription?.ended ?? true)) {
           this.fetches.delete(f.requestId);
         }
       },
@@ -658,7 +663,7 @@ export class Session {
       options.groupOrder,
       this.fetchContext,
     );
-    this.fetches.set(requestId, f);
+    this.fetches.set(requestId, { fetch: f });
     if (signal) {
       const onAbort = () => f.abort(abortReason(signal));
       signal.addEventListener("abort", onAbort, { once: true });
@@ -1225,7 +1230,7 @@ export class Session {
       this.fetchContext,
     );
     sub.fill = fill;
-    this.fetches.set(sub.requestId, fill);
+    this.fetches.set(sub.requestId, { fetch: fill, subscription: sub });
     sub.ready.then(
       () =>
         fill.establish(
@@ -1308,6 +1313,9 @@ export class Session {
 
   private removeSubscription(sub: TrackSubscription) {
     this.subscriptions.delete(sub);
+    if (this.fetches.get(sub.requestId)?.fetch.ended) {
+      this.fetches.delete(sub.requestId);
+    }
     const subs = this.aliases.get(sub.trackAlias);
     const i = subs?.indexOf(sub) ?? -1;
     if (subs && i >= 0) {
@@ -1369,8 +1377,8 @@ export class Session {
     for (const sub of [...this.subscriptions]) {
       sub.fail(err);
     }
-    for (const f of [...this.fetches.values()]) {
-      f.fail(err);
+    for (const { fetch } of [...this.fetches.values()]) {
+      fetch.fail(err);
     }
     for (const req of [...this.discoveries.values()]) {
       req.close(err);
@@ -1521,13 +1529,16 @@ export class Session {
       this.logger.debug("fetch stream ended inside its header", err);
       return;
     }
-    const f = this.fetches.get(requestId);
-    if (!f?.attach(reader)) {
+    const entry = this.fetches.get(requestId);
+    // A dropped fill stream still counts towards PUBLISH_DONE.
+    entry?.subscription?.streamStarted();
+    if (entry?.fetch.attach(reader)) {
+      await entry.fetch.receive(reader);
+    } else {
       this.logger.debug(`dropping fetch stream for request ${requestId}`);
       await reader.cancel(StreamErrorCode.Cancelled).catch(() => {});
-      return;
     }
-    await f.receive(reader);
+    entry?.subscription?.streamFinished();
   }
 
   private async runControlStream(cs: ControlStreamReader) {

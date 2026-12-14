@@ -2701,6 +2701,84 @@ describe("Session subscribe with fill", () => {
     expect(await collect(sub.fill!)).toEqual([]);
   });
 
+  it.each(["finished", "open"] as const)(
+    "drains when the only data stream is a fill (%s at PUBLISH_DONE)",
+    async (state) => {
+      const { session, server } = await connect();
+      const { sub, msg, request } = await subscribe(
+        session,
+        server,
+        { fill: {} },
+        { parameters: { largestObject: { group: 0, object: 0 } } },
+      );
+      const fill = openFetchStream(server, msg.requestId, [fetchObject(0, 0)]);
+      if (state === "finished") {
+        fill.close();
+        await sub.fill!.done;
+      } else {
+        const reader = sub.fill!.readable.getReader();
+        expect((await reader.read()).value?.type).toBe("object");
+        reader.releaseLock();
+      }
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      let ended = false;
+      void sub.done.then(
+        () => (ended = true),
+        () => {},
+      );
+      request.send(
+        encodePublishDone({ statusCode: 2, streamCount: 1, reason: "" }),
+      );
+      request.fin();
+      await request.bidi.finished;
+      if (state === "open") {
+        expect(ended).toBe(false);
+        fill.reset();
+        await expect(sub.fill!.done).rejects.toThrow("was reset");
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ended).toBe(true);
+      await expect(sub.done).resolves.toMatchObject({ streamCount: 1 });
+    },
+  );
+
+  it.each(["cancelled", "late"] as const)(
+    "drains when the fill stream opens after PUBLISH_DONE (fill %s)",
+    async (state) => {
+      const { session, server } = await connect();
+      const { sub, msg, request } = await subscribe(
+        session,
+        server,
+        { fill: {} },
+        { parameters: { largestObject: { group: 0, object: 0 } } },
+      );
+      if (state === "cancelled") {
+        await sub.fill!.cancel();
+      }
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      let ended = false;
+      void sub.done.then(
+        () => (ended = true),
+        () => {},
+      );
+      request.send(
+        encodePublishDone({ statusCode: 2, streamCount: 1, reason: "" }),
+      );
+      request.fin();
+      await request.bidi.finished;
+      expect(ended).toBe(false);
+
+      openFetchStream(server, msg.requestId, [fetchObject(0, 0)]).close();
+      if (state === "late") {
+        expect(await collect(sub.fill!)).toHaveLength(1);
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ended).toBe(true);
+    },
+  );
+
   it("cancels the fill stream on unsubscribe", async () => {
     const { session, server } = await connect();
     const { sub, msg } = await subscribe(
