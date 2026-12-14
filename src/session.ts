@@ -1,3 +1,4 @@
+import { abortable, abortReason } from "./abort";
 import { TruncatedError } from "./wire/buffer";
 import { ControlStreamReader } from "./control_stream";
 import { IncomingTrack, NamespaceRequest, TracksRequest } from "./discovery";
@@ -146,30 +147,6 @@ function base64ToBytes(base64: string): Uint8Array {
     bytes[i] = binaryString.charCodeAt(i);
   }
   return bytes;
-}
-
-function abortReason(signal: AbortSignal): Error {
-  return signal.reason instanceof Error
-    ? signal.reason
-    : new DOMException("aborted", "AbortError");
-}
-
-// Rejects with the abort reason if signal aborts before p settles.
-function abortable<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) {
-    return p;
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortReason(signal));
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    p.then(resolve, reject).finally(() =>
-      signal.removeEventListener("abort", onAbort),
-    );
-  });
 }
 
 // Session termination code for an error that ends the session.
@@ -398,6 +375,7 @@ export class Session {
   private discoveryContext: DiscoveryContext;
   private publisher: Publisher;
   private closeError?: SessionClosedError;
+  private getCloseError = () => this.closeError;
   private resolveClosed!: (info: SessionCloseInfo) => void;
   private rejectClosed!: (err: unknown) => void;
   private established: Promise<SetupOptions>;
@@ -440,7 +418,7 @@ export class Session {
     };
     this.discoveryContext = {
       logger: this.logger,
-      closeError: () => this.closeError,
+      closeError: this.getCloseError,
       afterTransportEvents: (f) => this.afterTransportEvents(f),
       remove: (req) => this.discoveries.delete(req.requestId),
     };
@@ -454,7 +432,7 @@ export class Session {
       },
       checkPeerRequestId: (id) => this.checkPeerRequestId(id),
       maxControlMessageSize: () => this.peerMaxControlMessageSize,
-      closeError: () => this.closeError,
+      closeError: this.getCloseError,
       goingAway: () => this.receivedGoAway,
       fail: (err) => this.afterTransportEvents(() => this.fail(err)),
       later: (f) => this.afterTransportEvents(f),
@@ -580,7 +558,8 @@ export class Session {
     if (this.closeError) {
       throw this.closeError;
     }
-    options.signal?.throwIfAborted();
+    const signal = options.signal;
+    signal?.throwIfAborted();
     if (this.receivedGoAway) {
       throw new MoqError("session is going away");
     }
@@ -595,13 +574,12 @@ export class Session {
     );
     this.nextRequestId += 2;
 
-    let stream: BidirectionalStream;
-    try {
-      stream = await this.conn.createBidirectionalStream();
-    } catch (err) {
-      throw (this.closeError as SessionClosedError | undefined) ?? err;
-    }
-    const request = new RequestStream(stream);
+    const request = await RequestStream.open(
+      this.conn,
+      this.getCloseError,
+      signal,
+    );
+    request.checkOpen(this.getCloseError(), signal);
     const sub = new TrackSubscription(
       requestId,
       track.namespace,
@@ -609,12 +587,6 @@ export class Session {
       request,
       this.subscriptionContext,
     );
-    // The session may have closed while the stream was opened.
-    const closeError = this.closeError as SessionClosedError | undefined;
-    if (closeError) {
-      request.cancel(StreamErrorCode.SessionClosed);
-      throw closeError;
-    }
     this.subscriptions.add(sub);
     if (options.fill) {
       this.startFill(sub, options);
@@ -636,7 +608,6 @@ export class Session {
       this.afterTransportEvents(() => this.fail(err)),
     );
 
-    const signal = options.signal;
     if (signal) {
       const onAbort = () => sub.cancel(abortReason(signal));
       if (signal.aborted) {
@@ -662,7 +633,8 @@ export class Session {
     if (this.closeError) {
       throw this.closeError;
     }
-    options.signal?.throwIfAborted();
+    const signal = options.signal;
+    signal?.throwIfAborted();
     if (this.receivedGoAway) {
       throw new MoqError("session is going away");
     }
@@ -677,13 +649,12 @@ export class Session {
     );
     this.nextRequestId += 2;
 
-    let stream: BidirectionalStream;
-    try {
-      stream = await this.conn.createBidirectionalStream();
-    } catch (err) {
-      throw (this.closeError as SessionClosedError | undefined) ?? err;
-    }
-    const request = new RequestStream(stream);
+    const request = await RequestStream.open(
+      this.conn,
+      this.getCloseError,
+      signal,
+    );
+    request.checkOpen(this.getCloseError(), signal);
     const f = new TrackFetch(
       requestId,
       track.namespace,
@@ -692,12 +663,6 @@ export class Session {
       options.groupOrder,
       this.fetchContext,
     );
-    // The session may have closed while the stream was opened.
-    const closeError = this.closeError as SessionClosedError | undefined;
-    if (closeError) {
-      request.cancel(StreamErrorCode.SessionClosed);
-      throw closeError;
-    }
     this.fetches.set(requestId, f);
     this.logger.debug(
       `fetching from ${formatTrack(track)} with request ${requestId}`,
@@ -716,7 +681,6 @@ export class Session {
       this.afterTransportEvents(() => this.fail(err)),
     );
 
-    const signal = options.signal;
     if (signal) {
       const onAbort = () => f.abort(abortReason(signal));
       if (signal.aborted) {
@@ -762,18 +726,12 @@ export class Session {
     );
     this.nextRequestId += 2;
 
-    let stream: BidirectionalStream;
-    try {
-      stream = await this.conn.createBidirectionalStream();
-    } catch (err) {
-      throw (this.closeError as SessionClosedError | undefined) ?? err;
-    }
-    const request = new RequestStream(stream);
-    const closeError = this.closeError as SessionClosedError | undefined;
-    if (closeError) {
-      request.cancel(StreamErrorCode.SessionClosed);
-      throw closeError;
-    }
+    const request = await RequestStream.open(
+      this.conn,
+      this.getCloseError,
+      signal,
+    );
+    request.checkOpen(this.getCloseError(), signal);
     this.logger.debug(
       `requesting status of ${formatTrack(track)} with request ${requestId}`,
     );
@@ -850,7 +808,8 @@ export class Session {
     if (this.closeError) {
       throw this.closeError;
     }
-    options.signal?.throwIfAborted();
+    const signal = options.signal;
+    signal?.throwIfAborted();
     if (this.receivedGoAway) {
       throw new MoqError("session is going away");
     }
@@ -863,20 +822,13 @@ export class Session {
     });
     this.nextRequestId += 2;
 
-    let stream: BidirectionalStream;
-    try {
-      stream = await this.conn.createBidirectionalStream();
-    } catch (err) {
-      throw (this.closeError as SessionClosedError | undefined) ?? err;
-    }
-    const request = new RequestStream(stream);
+    const request = await RequestStream.open(
+      this.conn,
+      this.getCloseError,
+      signal,
+    );
+    request.checkOpen(this.getCloseError(), signal);
     const req = new Request(requestId, ns, request, this.discoveryContext);
-    // The session may have closed while the stream was opened.
-    const closeError = this.closeError as SessionClosedError | undefined;
-    if (closeError) {
-      request.cancel(StreamErrorCode.SessionClosed);
-      throw closeError;
-    }
     this.discoveries.set(requestId, req);
     this.logger.debug(
       `sending request ${requestId} for namespace prefix ${formatTrack({ namespace: ns, name: new Uint8Array() })}`,
@@ -895,7 +847,6 @@ export class Session {
       .run(options.ongoaway)
       .catch((err) => this.afterTransportEvents(() => this.fail(err)));
 
-    const signal = options.signal;
     if (signal) {
       const onAbort = () => req.cancel(abortReason(signal));
       if (signal.aborted) {
